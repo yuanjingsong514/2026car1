@@ -1,0 +1,40 @@
+# Keil MDK-ARM
+*.uvguix.*
+*.uvoptx
+*.lst
+*.o
+*.d
+*.crf
+*.htm
+*.dep
+*.iex
+*.axf
+*.hex
+*.bin
+*.elf
+*.map
+*.build_log.htm
+JLinkLog.txt
+JLinkSettings.ini
+*.scvd
+
+# Build output
+Debug/
+DebugConfig/
+Release/
+Listings/
+Objects/
+RTE/
+
+# IDE
+.vs/
+.vscode/
+*.suo
+*.user
+*.sln
+*.tmp
+
+# OS
+Thumbs.db
+.DS_Store
+Desktop.ini
