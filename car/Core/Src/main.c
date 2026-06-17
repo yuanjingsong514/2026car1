@@ -27,6 +27,7 @@
 #include "motor.h"
 #include "tracker.h"
 #include "encoder.h"
+#include "telemetry.h"
 #include <stdio.h>
 /* USER CODE END Includes */
 
@@ -98,14 +99,15 @@ int main(void)
   MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
 
-// 1. 初始化各个模块
-  Motor_init();    
-  Encoder_init();  
-  Tracker_init();  
-	HAL_GPIO_WritePin(STBY_GPIO_Port, STBY_Pin, GPIO_PIN_SET);
+  // 1. 初始化各个模块
+  Motor_init();
+  Encoder_init();
+  Tracker_init();
+  HAL_GPIO_WritePin(STBY_GPIO_Port, STBY_Pin, GPIO_PIN_SET);
+  Telemetry_init();
 
-  // 2. 启动 10ms 中断 (这句你原本写对了)
-  HAL_TIM_Base_Start_IT(&htim6);   
+  // 2. 启动 1ms 中断 (PID 控制周期 10ms)
+  HAL_TIM_Base_Start_IT(&htim6);
 
   /* USER CODE END 2 */
 
@@ -169,11 +171,11 @@ void SystemClock_Config(void)
 /* USER CODE BEGIN 4 */
 /* USER CODE BEGIN 4 */
 
-// TIM6 10ms 中断回调（小车的大脑，每秒执行100次）
-// TIM6 10ms 中断回调（小车的大脑）
+// TIM6 1ms 中断回调（PID 控制周期 10ms）
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
     if (htim->Instance == TIM6) {
         static TrackCmd_t last_cmd = TRACK_FORWARD;
+        static uint8_t   cycle_cnt = 0;
 
         int16_t current_left_rpm  = Encoder_pulsesToRPM(Encoder_getLeft());
         int16_t current_right_rpm = Encoder_pulsesToRPM(Encoder_getRight());
@@ -187,13 +189,25 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
             last_cmd = track_cmd;
         }
 
-        int16_t left_rpm, right_rpm;
-        Tracker_applyCmd(track_cmd, &left_rpm, &right_rpm);
+        // 每 10ms 执行一次 PID 更新
+        if (++cycle_cnt >= 10) {
+            cycle_cnt = 0;
 
-        Motor_setTargetLeft(left_rpm);
-        Motor_setTargetRight(right_rpm);
+            int16_t left_rpm, right_rpm;
+            Tracker_applyCmd(track_cmd, &left_rpm, &right_rpm);
 
-        Motor_pidUpdate(current_left_rpm, current_right_rpm);
+            Motor_setTargetLeft(left_rpm);
+            Motor_setTargetRight(right_rpm);
+
+            Motor_pidUpdate(current_left_rpm, current_right_rpm);
+        }
+
+        // 遥测：每 50ms 发一帧 PID 数据到电脑
+        Telemetry_send(
+            Motor_getTargetLeft(),  current_left_rpm,  Motor_getLeftPWM(),
+            Motor_getTargetRight(), current_right_rpm, Motor_getRightPWM(),
+            sensor_val
+        );
     }
 }
 

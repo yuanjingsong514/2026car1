@@ -5,6 +5,10 @@
 static PID_t s_pidLeft  = {PID_KP, PID_KI, PID_KD, 1.0, 0, 0, 0};
 static PID_t s_pidRight = {PID_KP, PID_KI, PID_KD, 1.0, 0, 0, 0};
 
+// 最近一次 PWM 输出值 (供遥测读取)
+static int16_t s_lastLeftPWM  = 0;
+static int16_t s_lastRightPWM = 0;
+
 // 积分限幅 (防止积分饱和导致超调过大)
 #define INTEGRAL_LIMIT  2000.0f
 
@@ -25,6 +29,7 @@ static void setLeftPWM(int16_t speed)
     }
 
     if ((uint16_t)speed > PWM_MAX) speed = (int16_t)PWM_MAX;
+    s_lastLeftPWM = speed;
     __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, (uint32_t)speed);
 }
 
@@ -44,6 +49,7 @@ static void setRightPWM(int16_t speed)
     }
 
     if ((uint16_t)speed > PWM_MAX) speed = (int16_t)PWM_MAX;
+    s_lastRightPWM = speed;
     __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, (uint32_t)speed);
 }
 
@@ -105,6 +111,12 @@ void Motor_resetIntegral(void)
     s_pidLeft.lastError  = 0;
     s_pidRight.lastError = 0;
 }
+
+// 读取最近一次 PWM (供遥测)
+int16_t Motor_getLeftPWM(void)   { return s_lastLeftPWM; }
+int16_t Motor_getRightPWM(void)  { return s_lastRightPWM; }
+int16_t Motor_getTargetLeft(void)  { return s_pidLeft.targetRPM; }
+int16_t Motor_getTargetRight(void) { return s_pidRight.targetRPM; }
 
 // 紧急停止并清空 PID 积分器
 void Motor_stop(void)
