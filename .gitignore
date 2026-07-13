@@ -1,0 +1,12 @@
+Debug/
+targetConfigs/
+*.o
+*.d
+*.d_raw
+*.out
+*.map
+*.hex
+device_linker.cmd
+device.opt
+device.cmd.genlibs
+Event.dot
