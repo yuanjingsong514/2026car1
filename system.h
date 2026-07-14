@@ -33,7 +33,7 @@
 #define CONTROL_TIMER_IIDX      DL_TIMER_IIDX_ZERO
 
 /*===========================================================================
- * 按键 — PB16 (SysConfig 配置 Input+Pull-up)
+ * 按键 — PB16 (Input + Pull-up 需在 SysConfig 配置)
  *===========================================================================*/
 #define BUTTON_PORT              GPIOB
 #define BUTTON_PIN               DL_GPIO_PIN_16

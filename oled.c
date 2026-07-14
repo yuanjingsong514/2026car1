@@ -25,13 +25,14 @@ static inline uint8_t sda_r(void) {
 }
 static void dly(void) { delay_cycles(40); }
 
-static void i2c_start(void) {
+/*=== 共享软件 I2C 函数 (OLED + MPU6050 共用) ===*/
+void i2c_sw_start(void) {
     sda_h(); scl_h(); dly(); sda_l(); dly(); scl_l();
 }
-static void i2c_stop(void) {
+void i2c_sw_stop(void) {
     sda_l(); scl_h(); dly(); sda_h(); dly();
 }
-static uint8_t i2c_write(uint8_t data) {
+uint8_t i2c_sw_write(uint8_t data) {
     for (uint8_t i = 0; i < 8; i++) {
         if (data & 0x80) sda_h(); else sda_l();
         dly(); scl_h(); dly(); scl_l(); data <<= 1;
@@ -40,15 +41,28 @@ static uint8_t i2c_write(uint8_t data) {
     uint8_t ack = sda_r(); scl_l(); dly();
     return ack;
 }
+uint8_t i2c_sw_read(uint8_t ack) {
+    uint8_t data = 0;
+    sda_h();
+    for (uint8_t i = 0; i < 8; i++) {
+        dly(); scl_h(); dly();
+        data = (data << 1) | sda_r();
+        scl_l();
+    }
+    if (ack) sda_l(); else sda_h();  /* ACK / NACK */
+    dly(); scl_h(); dly(); scl_l();
+    sda_h();
+    return data;
+}
 
 /*=== OLED 写 ===*/
 static void oled_cmd(uint8_t c) {
-    i2c_start(); i2c_write(OLED_ADDR << 1); i2c_write(0x00); i2c_write(c); i2c_stop();
+    i2c_sw_start(); i2c_sw_write(OLED_ADDR << 1); i2c_sw_write(0x00); i2c_sw_write(c); i2c_sw_stop();
 }
 static void oled_data(const uint8_t *d, uint8_t n) {
-    i2c_start(); i2c_write(OLED_ADDR << 1); i2c_write(0x40);
-    for (uint8_t i = 0; i < n; i++) i2c_write(d[i]);
-    i2c_stop();
+    i2c_sw_start(); i2c_sw_write(OLED_ADDR << 1); i2c_sw_write(0x40);
+    for (uint8_t i = 0; i < n; i++) i2c_sw_write(d[i]);
+    i2c_sw_stop();
 }
 static void oled_pos(uint8_t p, uint8_t c) {
     oled_cmd(0xB0 | (p & 7));

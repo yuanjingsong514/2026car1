@@ -7,15 +7,18 @@
 #include "sensor.h"
 #include "uart_pid.h"
 #include "oled.h"
+#include "mpu6050.h"
 
 /*===========================================================================
  * 参数
  *===========================================================================*/
-#define CROSS_BLACK_THRESHOLD   7       /* >=7 黑 → 转弯 */
+#define CROSS_BLACK_THRESHOLD   4       /* >=4 黑 → 转弯 (更灵敏) */
 #define TURNS_PER_LAP           4       /* 4 弯 = 1 圈   */
 #define BTN_SHORT_MAX           100     /* 短按 <500ms   */
 #define BTN_LONG_MIN            200     /* 长按 >=1s     */
 #define POWERON_GRACE_TICKS     400     /* 上电保护 2s   */
+#define TURN_90_DEG             2000000 /* ~76° 陀螺积分        */
+#define TURN_COOLDOWN           100     /* 转弯冷却 500ms        */
 
 typedef enum {
     STATE_WAITING = 0,
@@ -29,6 +32,11 @@ static uint16_t    s_btn_hold_ticks = 0;
 static uint8_t     s_turn_count     = 0;
 static uint8_t     s_actual_lap     = 0;
 static bool        s_was_cross      = false;
+static int32_t     gyro_angle       = 0;     /* 陀螺仪积分角度 (显示用) */
+static int32_t     turn_angle       = 0;     /* 当前弯道累计角度        */
+static uint16_t    turn_cooldown    = 0;     /* 转弯冷却计数            */
+static uint16_t    done_ticks       = 0;     /* 回正计时                */
+static int16_t     last_diff        = 0;     /* 上次 diff, 丢线时用     */
 
 void UART1_IRQHandler(void)
 {
@@ -49,6 +57,7 @@ int main(void)
     NVIC_EnableIRQ(PID_UART_INST_INT_IRQN);
 
     oled_init();  /* OLED 在 UART 之后就绪之后初始化 */
+    mpu6050_init();
 
     uint16_t tick = 0;
     int16_t  left = 0, right = 0, pos = 0;
@@ -79,7 +88,9 @@ int main(void)
                     s_state = STATE_RUNNING;
                     s_actual_lap = 0;
                     s_turn_count = 0;
-                    s_was_cross  = true;
+                    turn_angle   = 0;
+                    turn_cooldown= 200;  /* 启动后 1s 不检测转弯 */
+                    gyro_angle   = 0;
                     s_btn_hold_ticks = 0;
                 } else if (s_state == STATE_DONE) {
                     s_state = STATE_WAITING;
@@ -102,45 +113,73 @@ int main(void)
             break;
 
         case STATE_RUNNING: {
-            /* 转弯检测 */
-            uint8_t bc = sensor_get_black_count();
-            bool is_cross = (bc >= CROSS_BLACK_THRESHOLD);
-            if (is_cross && !s_was_cross) {
-                s_turn_count++;
-                if (s_turn_count >= TURNS_PER_LAP) {
-                    s_turn_count = 0;
-                    s_actual_lap++;
+            /* 传感器转弯检测: 黑线数>=阈值 → 计一弯, 4弯=1圈 */
+            {
+                uint8_t bc = sensor_get_black_count();
+                if (bc >= CROSS_BLACK_THRESHOLD && !s_was_cross && turn_cooldown == 0) {
+                    s_turn_count++;
+                    s_was_cross = true;
+                    turn_cooldown = 60;
                 }
+                if (bc < (CROSS_BLACK_THRESHOLD - 1)) s_was_cross = false;
+                if (turn_cooldown > 0) turn_cooldown--;
             }
-            s_was_cross = is_cross;
+            if (s_turn_count >= TURNS_PER_LAP) {
+                s_turn_count = 0;
+                s_actual_lap++;
+            }
 
             if (s_actual_lap >= g_lap_count) {
                 s_state = STATE_DONE;
+                done_ticks = 0;
                 motor_set_both(0, 0);
                 left = 0; right = 0;
                 break;
             }
 
-            /* P控制 */
-            int16_t diff = pos >> 1;            /* ×0.5 */
-            int16_t base = 180;
+            /* P控制 + 丢线陀螺辅助 */
+            int16_t gz_now = mpu6050_read_gyro_z();
+            int16_t diff;
+            uint8_t bc = sensor_get_black_count();
+
+            if (bc == 0) {
+                diff = last_diff;
+                if (last_diff > 0) last_diff -= 2;
+                else if (last_diff < 0) last_diff += 2;
+            } else {
+                int16_t gz_now = mpu6050_read_gyro_z();
+                diff = pos >> 1;                          /* P=0.5 全程丝滑 */
+                last_diff = diff;
+            }
+            int16_t base = 200;
             left  = base + diff;
             right = base - diff;
 
-            if (left  > 700) left  = 700;
-            if (left  < -700) left = -700;
-            if (right > 700) right = 700;
-            if (right < -700) right = -700;
-            if (left > -100 && left < 100) left = 0;
-            if (right > -100 && right < 100) right = 0;
+            if (left  > 400) left  = 400;     /* 外轮加速 */
+            if (left  < 0)   left  = 0;       /* 内轮最多停, 不倒转 */
+            if (right > 400) right = 400;
+            if (right < 0)   right = 0;
+            if (left < 60)   left  = 0;       /* 死区 */
+            if (right < 60)  right = 0;
 
             motor_set_both(left, right);
             break;
         }
 
         case STATE_DONE:
-            motor_set_both(0, 0);
-            left = 0; right = 0;
+            done_ticks++;
+            if (done_ticks < 120) {
+                /* 回正 600ms: 陀螺修正车身角度 */
+                int16_t gz_now = mpu6050_read_gyro_z();
+                int16_t fix = -(gz_now / 50);
+                if (fix > 400) fix = 400;
+                if (fix < -400) fix = -400;
+                motor_set_both(fix, -fix);
+                left = fix; right = -fix;
+            } else {
+                motor_set_both(0, 0);
+                left = 0; right = 0;
+            }
             break;
         }
 
@@ -190,6 +229,19 @@ int main(void)
             buf[n++]='0'+s_turn_count;
             buf[n++]=' ';
 
+            /* angle */
+            {
+                int32_t a = gyro_angle / 262;  /* 近似角度 ×10 */
+                buf[n++]='A';buf[n++]=':';
+                if (a<0){buf[n++]='-';a=-a;}
+                if (a>=1000) buf[n++]='0'+(a/1000)%10;
+                if (a>=100)  buf[n++]='0'+(a/100)%10;
+                buf[n++]='0'+(a/10)%10;
+                buf[n++]='.';
+                buf[n++]='0'+(a%10);
+                buf[n++]=' ';
+            }
+
             /* 传感器 */
             buf[n++]='[';
             for (uint8_t s=0;s<12;s++)
@@ -203,27 +255,49 @@ int main(void)
             /*=== OLED ===*/
             {
                 char ob[20];
+
+                /* 第0行: 状态 */
                 if (s_state == STATE_WAITING)
-                    oled_show_string(0,0,"STATUS: READY  ");
+                    oled_show_string(0,0,"  READY - PRESS BTN");
                 else if (s_state == STATE_DONE)
-                    oled_show_string(0,0,"STATUS: DONE   ");
+                    oled_show_string(0,0,"  DONE!  LONG=RESET");
                 else
-                    oled_show_string(0,0,"STATUS: RUNNING");
+                    oled_show_string(0,0,"  RUNNING...        ");
 
-                ob[0]='L';ob[1]='A';ob[2]='P';ob[3]=':';ob[4]=' ';
-                ob[5]='0'+s_actual_lap;ob[6]='/';ob[7]='0'+g_lap_count;ob[8]=0;
-                oled_show_string(2,18,ob);
+                /* 第2行: 圈数 (大字, 居中) */
+                ob[0]=' ';ob[1]=' ';ob[2]='L';ob[3]='A';ob[4]='P';ob[5]=' ';
+                ob[6]='0'+s_actual_lap;ob[7]=' ';ob[8]='/';ob[9]=' ';
+                ob[10]='0'+g_lap_count;ob[11]=0;
+                oled_show_string(2,24,ob);
 
-                ob[0]='T';ob[1]='U';ob[2]='R';ob[3]='N';ob[4]=':';ob[5]=' ';
-                ob[6]='0'+s_turn_count;ob[7]='/';ob[8]='4';ob[9]=0;
-                oled_show_string(4,18,ob);
+                /* 第4行: 弯数 + 角度 */
+                ob[0]='T';ob[1]=':';ob[2]='0'+s_turn_count;ob[3]='/';ob[4]='4';
+                ob[5]=' ';ob[6]='A';ob[7]=':';
+                {
+                    int32_t ang = gyro_angle / 262;
+                    if (ang<0){ob[8]='-';ang=-ang;}else{ob[8]=' ';}
+                    ob[9]='0'+(ang/1000)%10;
+                    ob[10]='0'+(ang/100)%10;
+                    ob[11]='0'+(ang/10)%10;
+                }
+                ob[12]=0;
+                oled_show_string(4,6,ob);
 
-                uint8_t bc2 = sensor_get_black_count();
-                ob[0]='S';ob[1]=':';
-                ob[2]='0'+bc2/10;ob[3]='0'+bc2%10;
-                ob[4]='/';ob[5]='1';ob[6]='2';ob[7]=0;
-                oled_show_string(6,24,ob);
+                /* 第6行: 传感器黑点数 */
+                ob[0]='S';ob[1]='E';ob[2]='N';ob[3]=':';
+                ob[4]='0'+sensor_get_black_count()/10;
+                ob[5]='0'+sensor_get_black_count()%10;
+                ob[6]='/';ob[7]='1';ob[8]='2';ob[9]=0;
+                oled_show_string(6,30,ob);
             }
+        }
+
+        /*=== 陀螺仪积分 ===*/
+        {
+            int16_t gz = mpu6050_read_gyro_z();
+            gyro_angle += gz;
+            if (s_state == STATE_RUNNING)
+                turn_angle += gz;
         }
 
         delay_cycles(CPUCLK_FREQ / 200);
