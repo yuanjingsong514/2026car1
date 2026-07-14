@@ -60,37 +60,22 @@ int main(void)
             left = 0; right = 0;
             break;
 
-        case STATE_RUNNING: {
-            uint8_t bc = sensor_get_black_count();
-
-            if (bc == 0) {
-                /* 全白 → 按上次方向丝滑转弯 */
-                if (last_pos > 0)
-                    { left = 220; right = 80; }
-                else
-                    { left = 80;  right = 220; }
-            } else {
+        case STATE_RUNNING:
+            if (sensor_get_black_count() == 0)
+                pos = last_pos;           /* 全白: 用上次位置, 同公式不断档 */
+            else
                 last_pos = pos;
-                int16_t ad = (pos > 0) ? pos : -pos;
-                int16_t base;
-                if (ad > 200)      base = 160;        /* 大弯降速 */
-                else if (ad > 100) base = 180;        /* 中弯微降 */
-                else               base = 220;        /* 直线快跑 */
 
-                int16_t diff = pos >> 1;              /* P=0.5 */
-                left  = base + diff;
-                right = base - diff;
+            int16_t diff = (pos * 3) >> 3;      /* P=0.375 */
+            left  = 200 + diff;
+            right = 200 - diff;
 
-                if (left  > 400) left  = 400;
-                if (left  < 0)   left  = 0;
-                if (right > 400) right = 400;
-                if (right < 0)   right = 0;
-                if (left < 60)   left  = 0;
-                if (right < 60)  right = 0;
-            }
+            if (left  > 300) left  = 300;
+            if (left  < 80)  left  = 80;
+            if (right > 300) right = 300;
+            if (right < 80)  right = 80;
             motor_set_both(left, right);
             break;
-        }
         }
 
         /*=== 每 200ms 遥测 + OLED ===*/
