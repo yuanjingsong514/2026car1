@@ -38,6 +38,24 @@
 #define LAP_ENC_DEFAULT         5000
 
 /*===========================================================================
+ * 速度控制 — 弯道动态降速
+ *
+ *   |pos| ≤ CURVE_MILD   → 直道全速 (SPEED_STRAIGHT)
+ *   CURVE_MILD ~ SHARP   → 线性过渡
+ *   |pos| ≥ CURVE_SHARP  → 急弯低速 (SPEED_CURVE)
+ *
+ *   例: |pos|=250 → speed = 400 - (250-150)*(400-120)/(350-150) = 260
+ *===========================================================================*/
+#define SPEED_STRAIGHT          400     /* 直道高速 PWM (原200→提升一倍)  */
+#define SPEED_CURVE             120     /* 急弯低速 PWM                    */
+#define PWM_MAX                 600     /* 最大 PWM 限幅 (原300)           */
+#define PWM_MIN                 60      /* 最小 PWM 限幅                   */
+#define CURVE_MILD              150     /* |pos| 阈值: 直道→缓弯           */
+#define CURVE_SHARP             350     /* |pos| 阈值: 缓弯→急弯           */
+#define TRACK_KP_NUM            3       /* P 控制: diff = pos*3>>3 = *0.375*/
+#define TRACK_KP_SHIFT          3
+
+/*===========================================================================
  * 状态机
  *===========================================================================*/
 typedef enum {
@@ -116,6 +134,47 @@ static void enc_update(void)
     if (dl < 0) dl = -dl;
     if (dr < 0) dr = -dr;
     s_total_enc += (dl + dr) / 2;
+}
+
+/*===========================================================================
+ * 弯道动态速度 — 根据 |position| 分段线性调整基础速度
+ *
+ *   直道 (|pos|≤150) → SPEED_STRAIGHT (400)
+ *   缓弯 (150~350)   → 线性过渡
+ *   急弯 (|pos|≥350) → SPEED_CURVE (120)
+ *===========================================================================*/
+static int16_t calc_speed(int16_t position)
+{
+    int16_t abs_pos = (position < 0) ? -position : position;
+
+    if (abs_pos <= CURVE_MILD) {
+        return SPEED_STRAIGHT;
+    } else if (abs_pos >= CURVE_SHARP) {
+        return SPEED_CURVE;
+    } else {
+        int16_t frac = (int16_t)(((int32_t)(abs_pos - CURVE_MILD)
+                                * (SPEED_STRAIGHT - SPEED_CURVE))
+                               / (CURVE_SHARP - CURVE_MILD));
+        return SPEED_STRAIGHT - frac;
+    }
+}
+
+/*===========================================================================
+ * 循迹控制 (P 控制 + 弯道动态降速) — CALIBRATE 和 RUNNING 共用
+ * 输入 pos, 输出 left/right PWM
+ *===========================================================================*/
+static void track_control(int16_t pos, int16_t *left, int16_t *right)
+{
+    int16_t base  = calc_speed(pos);
+    int16_t diff  = (int16_t)(((int32_t)pos * TRACK_KP_NUM) >> TRACK_KP_SHIFT);
+
+    *left  = base + diff;
+    *right = base - diff;
+
+    if (*left  > PWM_MAX)  *left  = PWM_MAX;
+    if (*left  < PWM_MIN)  *left  = PWM_MIN;
+    if (*right > PWM_MAX)  *right = PWM_MAX;
+    if (*right < PWM_MIN)  *right = PWM_MIN;
 }
 
 /*===========================================================================
@@ -211,16 +270,8 @@ int main(void)
             else
                 last_pos = pos;
 
-            {
-                int16_t diff = (int16_t)(((int32_t)pos * 3) >> 3);
-                left  = 200 + diff;
-                right = 200 - diff;
-                if (left  > 300) left  = 300;
-                if (left  < 80)  left  = 80;
-                if (right > 300) right = 300;
-                if (right < 80)  right = 80;
-                motor_set_both(left, right);
-            }
+            track_control(pos, &left, &right);
+            motor_set_both(left, right);
 
             /* 按键按下 → 保存当前编码器值为一圈距离, 回 SETUP */
             if (btn_press) {
@@ -241,16 +292,8 @@ int main(void)
             else
                 last_pos = pos;
 
-            {
-                int16_t diff = (int16_t)(((int32_t)pos * 3) >> 3);
-                left  = 200 + diff;
-                right = 200 - diff;
-                if (left  > 300) left  = 300;
-                if (left  < 80)  left  = 80;
-                if (right > 300) right = 300;
-                if (right < 80)  right = 80;
-                motor_set_both(left, right);
-            }
+            track_control(pos, &left, &right);
+            motor_set_both(left, right);
 
             /* ★ 编码器计圈: 累计脉冲 >= 一圈脉冲 × (当前圈+1) */
             if (s_total_enc >= s_lap_enc * (int32_t)(s_current_lap + 1)) {
