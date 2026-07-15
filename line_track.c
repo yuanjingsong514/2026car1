@@ -1,17 +1,21 @@
 /**
  * @file    line_track.c
- * @brief   循迹控制 — 位置PD控制 (微分先行) + PWM变化率限制
+ * @brief   循迹控制 — PD 控制 (整数移位) + PWM 限幅 (恒定基础速度)
  *
- *   传感器位置 ──→ 位置PD ──→ 差速量 ──→ 限幅 ──→ PWM斜坡 ──→ 电机
+ * 基于 "最完美循迹" (提交 562d679) 的恒定速度风格:
  *
- *   D项采用"微分先行"(对测量值微分):
- *     D_term = -Kd * (meas(k) - meas(k-1)) / dt
- *   当位置快速偏离中心(入弯)时，D项产生预判反向力矩，提前修正。
+ *   传感器位置 ──→ P+D ──→ 差速量 ──→ 限幅 ──→ 左右电机
+ *                     ↑
+ *                基础速度 200 (全程恒定)
  *
- *   PWM斜坡: 每周期最多变化 PWM_RAMP_STEP，避免速度突变导致:
- *     - 车轮打滑
- *     - 车身晃动
- *     - 出弯加速突兀
+ *   全程基础速度恒定 200 (最完美循迹基线), 在其基础上加入 D 项 (微分先行):
+ *     P 项: diff_p = (pos * KP_NUM) >> KP_SHIFT          →  Kp = 0.375
+ *     D 项: diff_d = ((pos - last_pos) * KD_NUM) >> KD_SHIFT  →  Kd = 1.0
+ *
+ *   D 项对位置(测量值)微分, 位置快速变化(入弯)时产生预判反向力矩,
+ *   提前修正, 减少过冲和 S 形摆动。
+ *
+ *   全白丢线时, 用上次位置代入同公式 (无缝过渡), 与最完美循迹一致。
  */
 
 #include "line_track.h"
@@ -25,78 +29,34 @@ extern volatile int16_t g_telem_left;
 extern volatile int16_t g_telem_right;
 
 /*===========================================================================
- * PD 控制器 (位置环, 使用 pid.c 的 PID 实现)
- *===========================================================================*/
-static pid_t s_pos_pid;
-
-/*===========================================================================
  * 状态
  *===========================================================================*/
-static int16_t  s_last_position;
-static uint16_t s_lost_count;
-static int16_t  s_base_speed;         /* 运行时可调基础速度 */
-static int16_t  s_cur_left_pwm;       /* 当前左轮PWM (用于ramp) */
-static int16_t  s_cur_right_pwm;      /* 当前右轮PWM (用于ramp) */
+static int16_t  s_last_position;       /* 上次位置 (D 项微分 + 全白兜底)   */
+static int16_t  s_base_speed;          /* 基础速度 (恒定 200)              */
 
 /*===========================================================================
- * PWM 斜坡限制 — 每周期最多变化 step 个单位
+ * 调试快照 — 每个控制周期更新, 供 main.c 遥测读取
  *===========================================================================*/
-static int16_t ramp_pwm(int16_t current, int16_t target, int16_t step)
-{
-    int16_t delta = target - current;
-    if (delta > step)       return current + step;
-    if (delta < -step)      return current - step;
-    return target;
-}
-
-/*===========================================================================
- * 弯道动态速度 — 根据 |position| 分段线性调整基础速度
- *
- *   |pos| ≤ CURVE_MILD_THR           → 直道全速 (CURVE_SPEED_HIGH)
- *   CURVE_MILD_THR < |pos| ≤ CURVE_SHARP_THR → 线性过渡
- *   |pos| > CURVE_SHARP_THR           → 急弯低速 (CURVE_SPEED_LOW)
- *
- *   例: |pos|=250 → base = 400 - (250-150)*(400-120)/(350-150) = 330
- *===========================================================================*/
-static int16_t calc_curve_speed(int16_t position)
-{
-    int16_t abs_pos = (position < 0) ? -position : position;
-
-    if (abs_pos <= CURVE_MILD_THR) {
-        return CURVE_SPEED_HIGH;
-    } else if (abs_pos >= CURVE_SHARP_THR) {
-        return CURVE_SPEED_LOW;
-    } else {
-        /* 线性插值: high → low */
-        int16_t frac = (int16_t)(((int32_t)(abs_pos - CURVE_MILD_THR)
-                                * (CURVE_SPEED_HIGH - CURVE_SPEED_LOW))
-                               / (CURVE_SHARP_THR - CURVE_MILD_THR));
-        return CURVE_SPEED_HIGH - frac;
-    }
-}
+static int16_t  s_debug_p_term;        /* P 项贡献                        */
+static int16_t  s_debug_d_term;        /* D 项贡献                        */
+static int16_t  s_debug_base;          /* 当前基础速度                    */
+static int16_t  s_debug_diff;          /* PD 输出差速量                   */
+static uint8_t  s_debug_lost;          /* 丢线标志 (0=正常, 1=丢线中)      */
 
 void line_track_init(void)
 {
     s_last_position = 0;
-    s_lost_count    = 0;
     s_base_speed    = LINE_BASE_SPEED;
-    s_cur_left_pwm  = 0;
-    s_cur_right_pwm = 0;
 
-    /* 初始化位置 PD: Kp=1.2, Ki=0.02, Kd=3.0 */
-    pid_init(&s_pos_pid,
-             POS_KP_DEFAULT, POS_KI_DEFAULT, POS_KD_DEFAULT,
-             0.0f,                    /* setpoint = 0 (黑线居中)     */
-             POS_OUT_LIMIT,           /* 输出限幅 ±500               */
-             POS_INT_LIMIT);          /* 积分限幅 ±200               */
-
-    /* ★ 关键: 微分先行 — D项对测量值(位置)微分, 而非误差微分
-     *   位置快速偏离 → D项产生预判力矩, 不等误差变大就提前修正 */
-    s_pos_pid.derivative_on_measurement = true;
+    s_debug_p_term = 0;
+    s_debug_d_term = 0;
+    s_debug_base   = LINE_BASE_SPEED;
+    s_debug_diff   = 0;
+    s_debug_lost   = 0;
 }
 
 /*===========================================================================
- * 运行时可调接口 (供串口 PID 调参使用)
+ * 运行时可调接口
  *===========================================================================*/
 void line_track_set_base_speed(int16_t s)
 {
@@ -107,86 +67,104 @@ void line_track_set_base_speed(int16_t s)
 
 void line_track_set_pos_pid(float kp, float ki, float kd)
 {
-    pid_set_params(&s_pos_pid, kp, ki, kd);
-}
-
-void line_track_set_spd_pid(float a, float b, float c)
-{
-    (void)a; (void)b; (void)c;   /* 速度环预留 */
-}
-
-line_track_t* line_track_get_instance(void)
-{
-    return NULL;
+    /* 浮点接口保留兼容, 实际 PD 由整数移位宏 (KP_NUM/KP_SHIFT 等) 决定 */
+    (void)kp; (void)ki; (void)kd;
 }
 
 void line_track_stop(void)
 {
-    s_cur_left_pwm  = 0;
-    s_cur_right_pwm = 0;
     motor_set_both(0, 0);
 }
 
+void line_track_reset(void)
+{
+    s_last_position = 0;
+    s_debug_p_term  = 0;
+    s_debug_d_term  = 0;
+    s_debug_diff    = 0;
+    s_debug_lost    = 0;
+}
+
 /*===========================================================================
- * 循迹主循环 (每 5ms 调用一次, dt=0.005s)
+ * 限幅到 [min, max]
+ *===========================================================================*/
+static int16_t clamp_pwm(int16_t val, int16_t lo, int16_t hi)
+{
+    if (val > hi) return hi;
+    if (val < lo) return lo;
+    return val;
+}
+
+/*===========================================================================
+ * 循迹主循环 (每 5ms 调用一次)
  *===========================================================================*/
 void line_track_run(void)
 {
     int16_t position;
-    int16_t diff;
+    int16_t delta;
+    int16_t diff_p, diff_d, diff;
     int16_t left_pwm, right_pwm;
-    int16_t base = CURVE_SPEED_HIGH;   /* 默认直道速度, 下面动态调整 */
 
     /*--- 读传感器 ---*/
     position = sensor_calc_position();
 
-    /*--- 丢线处理 ---*/
-    if (position == SENSOR_POSITION_LOST) {
-        s_lost_count++;
-        if (s_lost_count > 200) {
-            /* 丢线超1秒 → 半速直行 (也走ramp, 不直接跳变) */
-            int16_t half = CURVE_SPEED_HIGH / 2;
-            s_cur_left_pwm  = ramp_pwm(s_cur_left_pwm,  half, PWM_RAMP_STEP);
-            s_cur_right_pwm = ramp_pwm(s_cur_right_pwm, half, PWM_RAMP_STEP);
-            motor_set_both(s_cur_left_pwm, s_cur_right_pwm);
-            return;
-        }
+    /*--- 全白丢线: 用上次位置代入同公式 (无缝过渡, 同最完美循迹) ---
+     *   不返回 LOST, 也不停车, 而是沿用上一次的修正方向,
+     *   让小车顺着惯性继续找回线, 避免断档打齿。 */
+    if (sensor_get_black_count() == 0) {
         position = s_last_position;
+        s_debug_lost = 1;
     } else {
-        s_lost_count = 0;
+        s_debug_lost = 0;
     }
+
+    /*--- 位置变化量 (D 项用) ---*/
+    delta = position - s_last_position;
     s_last_position = position;
 
-    /*--- ★ 弯道动态降速: |pos|越大→速度越低, 入弯前自动减速 ---*/
-    base = calc_curve_speed(position);
+    /*--- ★ PD 计算 (整数移位, 无浮点) ---
+     *   P 项: 偏离中心的比例修正
+     *   D 项: 位置变化速度的预判修正 (微分先行, 减少 S 形摆动)
+     *
+     *   符号: pos>0 (车偏左) → 需要 right = base - diff, left = base + diff
+     *        pos<0 (车偏右) → 反之。diff 自动带正负号, 无需额外处理。 */
+    diff_p = (int16_t)((position * KP_NUM) >> KP_SHIFT);
+    diff_d = (int16_t)((delta    * KD_NUM) >> KD_SHIFT);
+    diff   = diff_p + diff_d;
 
-    /*--- ★ 位置PD计算差速量 (dt=5ms=0.005s) ---
-     *   D项(微分先行)在位置快速变化时产生预判力矩:
-     *   - 入弯 → 位置快速偏离中心 → D项提前加大差速 → 不等偏移变大就修正
-     *   - 直道 → 位置稳定 → D项≈0, P项主导小幅度修正           */
-    diff = (int16_t)pid_calculate(&s_pos_pid, (float)position, 0.005f);
+    /*--- 左右 PWM (恒定基础速度 + PD 差速) ---*/
+    left_pwm  = s_base_speed + diff;
+    right_pwm = s_base_speed - diff;
 
-    /*--- 左右PWM ---*/
-    left_pwm  = base + diff;
-    right_pwm = base - diff;
+    /*--- PWM 限幅 [LINE_MIN_SPEED, LINE_MAX_SPEED] ---
+     *   外轮最大 300 (防打滑), 内轮最小 80 (防完全停转) */
+    left_pwm  = clamp_pwm(left_pwm,  LINE_MIN_SPEED, LINE_MAX_SPEED);
+    right_pwm = clamp_pwm(right_pwm, LINE_MIN_SPEED, LINE_MAX_SPEED);
 
-    /*--- 限幅 ---*/
-    if (left_pwm  > LINE_MAX_SPEED)  left_pwm  = LINE_MAX_SPEED;
-    if (left_pwm  < -LINE_MAX_SPEED) left_pwm  = -LINE_MAX_SPEED;
-    if (right_pwm > LINE_MAX_SPEED)  right_pwm = LINE_MAX_SPEED;
-    if (right_pwm < -LINE_MAX_SPEED) right_pwm = -LINE_MAX_SPEED;
+    /*--- 调试快照 ---*/
+    s_debug_p_term = diff_p;
+    s_debug_d_term = diff_d;
+    s_debug_base   = s_base_speed;
+    s_debug_diff   = diff;
 
-    if (left_pwm  > -LINE_MIN_SPEED && left_pwm  < LINE_MIN_SPEED) left_pwm  = 0;
-    if (right_pwm > -LINE_MIN_SPEED && right_pwm < LINE_MIN_SPEED) right_pwm = 0;
-
-    /*--- 更新遥测 (ramp后的实际输出) ---*/
-    s_cur_left_pwm  = ramp_pwm(s_cur_left_pwm,  left_pwm,  PWM_RAMP_STEP);
-    s_cur_right_pwm = ramp_pwm(s_cur_right_pwm, right_pwm, PWM_RAMP_STEP);
-
+    /*--- 遥测 ---*/
     g_telem_pos   = position;
-    g_telem_left  = s_cur_left_pwm;
-    g_telem_right = s_cur_right_pwm;
+    g_telem_left  = left_pwm;
+    g_telem_right = right_pwm;
 
-    /*--- 输出 (经过斜坡平滑) ---*/
-    motor_set_both(s_cur_left_pwm, s_cur_right_pwm);
+    /*--- 输出到电机 ---*/
+    motor_set_both(left_pwm, right_pwm);
+}
+
+/*===========================================================================
+ * 获取 PD 调试信息 (供 main.c 串口遥测)
+ *===========================================================================*/
+void line_track_get_debug(int16_t *p_term, int16_t *d_term,
+                          int16_t *base, int16_t *diff, uint8_t *lost)
+{
+    if (p_term) *p_term = s_debug_p_term;
+    if (d_term) *d_term = s_debug_d_term;
+    if (base)   *base   = s_debug_base;
+    if (diff)   *diff   = s_debug_diff;
+    if (lost)   *lost   = s_debug_lost;
 }

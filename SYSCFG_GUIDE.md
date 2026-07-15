@@ -1,101 +1,59 @@
-# SysConfig GPIO 完整配置清单
+# SysConfig 配置清单 — ⚠️ 已过时（勿直接照用）
 
-在 CCS Theia 中打开 `empty.syscfg`，点击 **ADD → GPIO**，依次添加以下全部引脚。
-
----
-
-## 一、电机方向控制 (5个 GPIO Output)
-
-| 添加顺序 | Name | Port | Pin | Direction | Init Value |
-|---------|------|------|-----|-----------|------------|
-| 1 | `Motor_AIN1` | GPIOA | PA12 | Output | Low |
-| 2 | `Motor_AIN2` | GPIOA | PA13 | Output | Low |
-| 3 | `Motor_BIN1` | GPIOA | PA14 | Output | Low |
-| 4 | `Motor_BIN2` | GPIOA | PA15 | Output | Low |
-| 5 | `Motor_STBY` | GPIOB | PB1 | Output | **High** |
+> **本文件内容已严重过时，与当前 `empty.syscfg` 不一致。**
+>
+> 此文档中给出的引脚号（PWM 定时器 TIMG0、BIN1/BIN2=PA14/PA15、STBY=PB1、编码器 PA10/PA11/PB6/PB7 等）
+> **全部与实际配置不符**。若照此文档在 SysConfig 中配置或接线，小车将无法正常运转。
+>
+> ✅ **正确做法：**
+> - 接线请看 **`WIRING.md`**（权威单一事实源，与 `empty.syscfg` 一致）。
+> - 需要查看当前真实 SysConfig 配置，直接打开 `empty.syscfg`，或在 CCS Theia 中双击该文件以图形方式查看。
+>
+> 本文件仅作历史记录保留，不再维护。
+>
 
 ---
 
-## 二、编码器 (4个 GPIO Input)
+## 当前实际配置摘要（来自 `empty.syscfg`，以此为准）
 
-| 添加顺序 | Name | Port | Pin | Direction | Resistor | Interrupt |
-|---------|------|------|-----|-----------|----------|-----------|
-| 6 | `Enc_LeftA` | GPIOA | PA10 | Input | Pull-up | **Rising edge** |
-| 7 | `Enc_LeftB` | GPIOA | PA11 | Input | Pull-up | (不勾选) |
-| 8 | `Enc_RightA` | GPIOB | PB6 | Input | Pull-up | **Rising edge** |
-| 9 | `Enc_RightB` | GPIOB | PB7 | Input | Pull-up | (不勾选) |
+| 模块 | 实际配置 |
+|------|----------|
+| 电机方向 AIN1/AIN2 | PA12 / PA13 |
+| 电机方向 BIN1/BIN2 | PB0 / PB1 |
+| 电机 STBY | PB12（Output High） |
+| 左 PWM | **TIMG6 / PA29**（`MotorPWM_Left`，Period=1600，20kHz） |
+| 右 PWM | **TIMG8 / PA7**（`MotorPWM_Right`，Period=1600，20kHz） |
+| 编码器 左 A/B | PB18 / PB17（PORTB Upper，GROUP2 中断） |
+| 编码器 右 A/B | PB21 / PB22 |
+| 按键 | PB16（内部上拉，Input） |
+| UART1 | PB6=TX / PB7=RX，115200（`PID_UART`） |
+| 传感器 | **实际走 UART1，非 GPIO**（`.syscfg` 中残留的 SENSOR GPIO 未被代码使用） |
+| OLED / MPU6050 | 软件 I2C，PA10=SDA / PA11=SCL（由代码直接操作 GPIO，非 SysConfig 模块） |
 
----
-
-## 三、12路灰度传感器 (12个 GPIO Input)
-
-| 添加顺序 | Name | Port | Pin | Direction |
-|---------|------|------|-----|-----------|
-| 10 | `Sensor_S0` | GPIOA | PA16 | Input |
-| 11 | `Sensor_S1` | GPIOA | PA17 | Input |
-| 12 | `Sensor_S2` | GPIOA | PA18 | Input |
-| 13 | `Sensor_S3` | GPIOA | PA21 | Input |
-| 14 | `Sensor_S4` | GPIOA | PA22 | Input |
-| 15 | `Sensor_S5` | GPIOA | PA23 | Input |
-| 16 | `Sensor_S6` | GPIOA | PA26 | Input |
-| 17 | `Sensor_S7` | GPIOA | PA27 | Input |
-| 18 | `Sensor_S8` | GPIOA | PA28 | Input |
-| 19 | `Sensor_S9` | GPIOA | PA29 | Input |
-| 20 | `Sensor_S10` | GPIOB | PB2 | Input |
-| 21 | `Sensor_S11` | GPIOB | PB3 | Input |
+> 注：PWM 与编码器的定时器/中断细节在 `.syscfg` 中通过 `$suggestSolution` 固定（左=TIMG6、右=TIMG8），
+> 与本文件下方过时表格里的 TIMG0/TIMG12 等均不一致。
 
 ---
 
-## 四、PWM 模块
+<!--
+  ========== 以下为过时内容，仅作历史记录，切勿照用 ==========
+-->
 
-ADD → PWM:
+## （已过时）原始清单 — 错误对照
 
-| 属性 | 值 |
-|------|-----|
-| Name | `MotorPWM` |
-| Peripheral | TIMG0 |
-| CCP0 Pin | PA5 |
-| CCP1 Pin | PA6 |
-| Timer Count | **1600** |
-| Clock Prescale | 1 |
+> 下面这张表是本文档的原始版本，**引脚号多数错误**，保留仅为说明"为什么不能用它"。
 
----
-
-## 五、TIMER 模块
-
-ADD → TIMER:
-
-| 属性 | 值 |
-|------|-----|
-| Name | `CtrlTimer` |
-| Peripheral | TIMG12 |
-| Timer Mode | Periodic |
-| Timer Count | 20000 |
-| Clock Prescale | 8 |
-| Start Timer | 不勾选 |
-| Interrupts | 勾选 ZERO |
-
----
-
-## 完成后的模块清单
-
-```
-SYSCTL        (系统时钟)
-Board         (板级支持)
-Motor_AIN1    GPIOA.PA12  Output Low
-Motor_AIN2    GPIOA.PA13  Output Low
-Motor_BIN1    GPIOA.PA14  Output Low
-Motor_BIN2    GPIOA.PA15  Output Low
-Motor_STBY    GPIOB.PB1   Output High
-Enc_LeftA     GPIOA.PA10  Input Pull-up IntRise
-Enc_LeftB     GPIOA.PA11  Input Pull-up
-Enc_RightA    GPIOB.PB6   Input Pull-up IntRise
-Enc_RightB    GPIOB.PB7   Input Pull-up
-Sensor_S0~S11 (PA16~PA29, PB2~PB3)  12路 Input
-MotorPWM      TIMG0  PA5/PA6  20kHz
-CtrlTimer     TIMG12  200Hz 中断
-```
-
-## 六、保存编译
-
-Ctrl+S → Build (🔨) → Debug (🐞)
+| 模块 | 本表（错） | 实际 `.syscfg`（对） |
+|------|-----------|----------------------|
+| Motor_AIN1 | PA12 | PA12 ✅ |
+| Motor_AIN2 | PA13 | PA13 ✅ |
+| Motor_BIN1 | PA14 | ❌ 实际 PB0 |
+| Motor_BIN2 | PA15 | ❌ 实际 PB1 |
+| Motor_STBY | PB1 | ❌ 实际 PB12 |
+| Enc_LeftA | PA10 IntRise | ❌ 实际 PB18 |
+| Enc_LeftB | PA11 | ❌ 实际 PB17 |
+| Enc_RightA | PB6 IntRise | ❌ 实际 PB21 |
+| Enc_RightB | PB7 | ❌ 实际 PB22 |
+| PWM | TIMG0 PA5/PA6 | ❌ 实际 TIMG6 PA29 / TIMG8 PA7 |
+| CtrlTimer | TIMG12 | （TIMG12 控制定时器配置存在，但当前 main.c 未启用 `control_timer_init()`） |
+| Sensor_S0~S11 | PA16~PA29, PB2~PB3 | 实际传感器走 UART，这些 GPIO 未被代码使用 |

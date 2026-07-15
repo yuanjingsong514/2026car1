@@ -9,30 +9,33 @@
 
 #include "system.h"
 
-volatile bool     g_control_flag    = false;
 volatile int32_t  g_enc_left_count  = 0;
 volatile int32_t  g_enc_right_count = 0;
-volatile uint8_t  g_lap_count       = 1;
+
+/* 循迹遥测变量 (line_track.c 写, main.c 读) */
+volatile int16_t  g_telem_pos       = 0;
+volatile int16_t  g_telem_left      = 0;
+volatile int16_t  g_telem_right     = 0;
 
 /*===========================================================================
  * 编码器中断使能
  *
  * SysConfig 已配好 GPIO Input+Pull-up, 这里只需:
  *   1. 设置中断触发边沿 (上升沿)
- *   2. 使能 GPIO 中断
- *   3. 使能 NVIC
+ *   2. 清除可能残留的中断标志
+ *   3. 使能 GPIO 中断 + NVIC
  *===========================================================================*/
 void encoder_interrupt_init(void)
 {
     /* 左编码器 A 相 — PB18, 上升沿中断 (PIN>=16 用 Upper) */
     DL_GPIO_setUpperPinsPolarity(GPIOB, DL_GPIO_PIN_18_EDGE_RISE);
-    DL_GPIO_clearInterruptStatus(GPIOB, DL_GPIO_PIN_18);
-    DL_GPIO_enableInterrupt(GPIOB, DL_GPIO_PIN_18);
+    DL_GPIO_clearInterruptStatus(GPIOB, DL_GPIO_PIN_18_EDGE_RISE);
+    DL_GPIO_enableInterrupt(GPIOB, DL_GPIO_PIN_18_EDGE_RISE);
 
     /* 右编码器 A 相 — PB21, 上升沿中断 */
     DL_GPIO_setUpperPinsPolarity(GPIOB, DL_GPIO_PIN_21_EDGE_RISE);
-    DL_GPIO_clearInterruptStatus(GPIOB, DL_GPIO_PIN_21);
-    DL_GPIO_enableInterrupt(GPIOB, DL_GPIO_PIN_21);
+    DL_GPIO_clearInterruptStatus(GPIOB, DL_GPIO_PIN_21_EDGE_RISE);
+    DL_GPIO_enableInterrupt(GPIOB, DL_GPIO_PIN_21_EDGE_RISE);
 
     /* GPIOB 中断由 GROUP2_IRQHandler 处理, 使能 NVIC */
     NVIC_EnableIRQ(GPIOB_INT_IRQn);
@@ -70,7 +73,6 @@ void control_timer_init(void)
 void TIMG12_IRQHandler(void)
 {
     DL_TimerG_clearInterruptStatus(TIMG12, CONTROL_TIMER_IIDX);
-    g_control_flag = true;
 }
 
 /*===========================================================================
@@ -80,28 +82,32 @@ void TIMG12_IRQHandler(void)
  * 上升沿触发后, 读 B 相电平判断方向:
  *   A↑且B=HIGH → 正转 → count++
  *   A↑且B=LOW  → 反转 → count--
+ *
+ * ★ 健壮性要点:
+ *   1. 进入 ISR 先读引脚电平 (此时 A 相刚跳到 HIGH, 抓取最准)
+ *   2. 用 EDGE_RISE 掩码清除中断标志 (官方要求, 普通PIN掩码可能清不掉)
+ *   3. 清标志放在读引脚之后, 避免读电平与清标志之间又来一个边沿造成漏计
+ *   4. 读 B 相电平也在此 ISR 内完成 (利用 A↑时刻 B 的相位关系判方向)
  *===========================================================================*/
 void GROUP2_IRQHandler(void)
 {
-    /* 读 A 相电平 — 上升沿中断后引脚应为 HIGH */
+    /* 1. 读 A 相电平 (上升沿中断触发瞬间, A 相应为 HIGH) */
     uint32_t left_a  = DL_GPIO_readPins(GPIOB, DL_GPIO_PIN_18);
     uint32_t right_a = DL_GPIO_readPins(GPIOB, DL_GPIO_PIN_21);
 
-    DL_GPIO_clearInterruptStatus(GPIOB, DL_GPIO_PIN_18 | DL_GPIO_PIN_21);
+    /* 2. 读 B 相电平 (与 A 相同步采样, 判方向) */
+    uint32_t left_b  = DL_GPIO_readPins(GPIOB, DL_GPIO_PIN_17);
+    uint32_t right_b = DL_GPIO_readPins(GPIOB, DL_GPIO_PIN_22);
 
-    /* 左编码器 (PB18=A, PB17=B) */
+    /* 3. 清除中断标志 (用 EDGE_RISE 掩码) */
+    DL_GPIO_clearInterruptStatus(GPIOB,
+        DL_GPIO_PIN_18_EDGE_RISE | DL_GPIO_PIN_21_EDGE_RISE);
+
+    /* 4. 计数 — A 相 HIGH 时, B 相 HIGH=正转(+), LOW=反转(-) */
     if (left_a) {
-        if (DL_GPIO_readPins(GPIOB, DL_GPIO_PIN_17))
-            g_enc_left_count++;
-        else
-            g_enc_left_count--;
+        g_enc_left_count += (left_b) ? 1 : -1;
     }
-
-    /* 右编码器 (PB21=A, PB22=B) */
     if (right_a) {
-        if (DL_GPIO_readPins(GPIOB, DL_GPIO_PIN_22))
-            g_enc_right_count++;
-        else
-            g_enc_right_count--;
+        g_enc_right_count += (right_b) ? 1 : -1;
     }
 }

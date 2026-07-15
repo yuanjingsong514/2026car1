@@ -70,6 +70,12 @@ int16_t sensor_calc_position(void)
     if (!g_ready) return sensor_get_last_position();
     g_ready = 0;
 
+    /* 丢线检测: 12 路全白 → 返回 LOST, 交由上层(line_track)决定如何兜底 */
+    if (sensor_get_black_count() == 0) {
+        g_last_position = SENSOR_POSITION_LOST;
+        return SENSOR_POSITION_LOST;
+    }
+
     for (i = 0; i < 12; i++) {
         if (g_binary[i]) sum += w[i];
     }
