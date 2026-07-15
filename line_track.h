@@ -29,6 +29,13 @@
 #define LINE_BASE_SPEED         200         /* 基础速度 (0~1000)          */
 #define LINE_MAX_SPEED          800         /* 最大速度限制                */
 #define LINE_MIN_SPEED          80          /* 最小速度限制                */
+#define PWM_RAMP_STEP           50          /* PWM变化率限制 (每5ms最大步进) */
+
+/* 弯道动态降速 — 根据 |position| 分段线性调整基础速度 */
+#define CURVE_SPEED_HIGH        400         /* 直道高速 (|pos|≈0)          */
+#define CURVE_SPEED_LOW         120         /* 急弯低速 (|pos|≥350)        */
+#define CURVE_MILD_THR          150         /* |pos|阈值: 直道→缓弯        */
+#define CURVE_SHARP_THR         350         /* |pos|阈值: 缓弯→急弯        */
 
 /*===========================================================================
  * 位置 PID 默认参数 (可根据实际调试修改)
