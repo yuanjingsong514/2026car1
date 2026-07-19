@@ -14,7 +14,24 @@
 #define MPU_SCL_PIN             DL_GPIO_PIN_9
 #define MPU6050_ADDR            0x68
 
-void mpu6050_init(void);
-int16_t mpu6050_read_gyro_z(void);
+/* 基础读写 */
+void    mpu6050_init(void);
+int16_t mpu6050_read_gyro_z(void);   /* 去零偏后的 Z 轴角速度 (LSB) */
+int16_t mpu6050_get_bias(void);           /* 读校准零偏 (诊断用) */
+
+/*===========================================================================
+ * Yaw 积分 API (Z 轴偏航角)
+ *
+ *   mpu6050_yaw_update() 每 5ms 调一次, 把角速度积成角度。
+ *   单位: centidegree (1° = 100), int32 累加。
+ *
+ *   ★ 标定 (2026-07-19 实测): 缩放系数 175 (修正芯片 1.5x 灵敏度偏差),
+ *     符号 CCW+ / CW-, 死区 20 LSB。详见 mpu6050.c 注释。
+ *===========================================================================*/
+void    mpu6050_yaw_update(void);        /* 每 5ms 调: 积分 yaw            */
+int32_t mpu6050_get_yaw(void);           /* 读当前 yaw (centidegree)       */
+void    mpu6050_lock_yaw(void);          /* 锁定当前航向                   */
+int32_t mpu6050_get_locked_yaw(void);    /* 读锁定航向                     */
+void    mpu6050_reset_yaw(void);         /* 清零 yaw (调试用)              */
 
 #endif

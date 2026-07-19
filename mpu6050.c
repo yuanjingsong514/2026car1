@@ -117,11 +117,16 @@ static int16_t mpu_read_16(uint8_t reg_h)
 /*=================================================================
  * 公开 API
  *=================================================================*/
-static int16_t gyro_z_bias = 0;   /* 校准零偏 */
+static int16_t gyro_z_bias = 0;   /* 校准零偏 (运行时会被动态跟踪修正) */
+
+/* Yaw 积分状态 (mpu6050_init 会清零, yaw_update 每 5ms 累加) */
+static int32_t s_yaw_cd     = 0;       /* 累积偏航角 (centidegree)        */
+static int32_t s_yaw_locked = 0;       /* 锁定航向 (lock_yaw 存这里)      */
 
 void mpu6050_init(void)
 {
     int32_t sum = 0;
+    int i;
     mpu_gpio_init();
     delay_cycles(CPUCLK_FREQ / 10);
 
@@ -131,14 +136,79 @@ void mpu6050_init(void)
     mpu_write_reg(0x1C, 0x00);   /* 加速度 ±2g */
 
     /* 校准: 采样 200 次取平均 (小车必须静止) */
-    for (int i = 0; i < 200; i++) {
+    for (i = 0; i < 200; i++) {
         sum += mpu_read_16(0x47);
         delay_cycles(CPUCLK_FREQ / 200);  /* 5ms */
     }
     gyro_z_bias = (int16_t)(sum / 200);
+
+    /* 校准完清零 yaw 起步 */
+    s_yaw_cd     = 0;
+    s_yaw_locked = 0;
 }
 
 int16_t mpu6050_read_gyro_z(void)
 {
     return mpu_read_16(0x47) - gyro_z_bias;   /* 去零偏 */
 }
+
+/* 读校准零偏 (诊断/显示用) */
+int16_t mpu6050_get_bias(void)
+{
+    return gyro_z_bias;
+}
+
+/*=================================================================
+ * Yaw 积分 (Z 轴偏航角, centidegree)
+ *
+ *   每 5ms 调一次 mpu6050_yaw_update(): 把当前角速度积分成角度。
+ *   s_yaw_cd 单位 centidegree (1° = 100), int32 累加。
+ *
+ *   推导: ±250°/s 量程, LSB ≈ 131/°/s。
+ *         每 5ms 角度增量 = gz × 5ms × (1/131)° = gz/262 centidegree。
+ *
+ *   ★ 标定修正 (2026-07-19 实测): 芯片灵敏度比标称高, 主循环5ms调用下
+ *     实测精确 90° = 9000 对应除数 20 (非理论 262)。
+ *
+ *   ★ 符号 (标定): 逆时针 (CCW) 为正, 顺时针 (CW) 为负。
+ *
+ *   ★ 动态零偏跟踪 (治静止漂移/温漂, 2026-07-19):
+ *     MPU6050 零偏随温度缓慢漂, 校准值会失效。运行时若 |gz| 小于
+ *     YAW_STILL_BAND (车没在转), 此时 gz 读数就是实时零偏, 用它缓慢
+ *     修正 gyro_z_bias (每帧吃 1/32, 约10s收敛)。车正常转弯 gz 远大于
+ *     STILL_BAND, 不进跟踪分支, 不会吃掉真实转向。
+ *=================================================================*/
+#define YAW_LSB_PER_CENTIDEG    20      /* 实测标定: 精确90°=9000 (主循环5ms调用) */
+#define YAW_GZ_DEADBAND         20      /* 积分死区 (LSB), 防静止微积分 */
+#define YAW_STILL_BAND          60      /* 静止判定带 (LSB), |gz|<此值视为静止 */
+#define YAW_BIAS_TRACK_DIV      32      /* 零偏跟踪速率: bias += gz/32 (约10s收敛) */
+
+/* 每 5ms 调用: 把当前 Z 轴角速度积进 yaw (含动态零偏跟踪) */
+void mpu6050_yaw_update(void)
+{
+    int16_t gz_raw = mpu_read_16(0x47);                  /* 原始读数 (未减 bias) */
+    int16_t gz     = (int16_t)(gz_raw - gyro_z_bias);    /* 去零偏 */
+
+    /* 静止时动态跟踪零偏 (温漂补偿) */
+    if (gz < YAW_STILL_BAND && gz > -YAW_STILL_BAND) {
+        gyro_z_bias = (int16_t)(gyro_z_bias + gz / YAW_BIAS_TRACK_DIV);
+        gz = (int16_t)(gz_raw - gyro_z_bias);            /* 跟踪后重算 gz */
+    }
+
+    /* 积分 (仍加死区, 双保险) */
+    if (gz > YAW_GZ_DEADBAND || gz < -YAW_GZ_DEADBAND) {
+        s_yaw_cd += gz / YAW_LSB_PER_CENTIDEG;
+    }
+}
+
+/* 读当前偏航角 (centidegree, 1°=100) */
+int32_t mpu6050_get_yaw(void)        { return s_yaw_cd; }
+
+/* 锁定当前航向 (存到 s_yaw_locked, 供 gap 等模块做基准) */
+void    mpu6050_lock_yaw(void)       { s_yaw_locked = s_yaw_cd; }
+
+/* 读锁定航向 */
+int32_t mpu6050_get_locked_yaw(void) { return s_yaw_locked; }
+
+/* 清零偏航角 (调试/重新起步用) */
+void    mpu6050_reset_yaw(void)      { s_yaw_cd = 0; s_yaw_locked = 0; }

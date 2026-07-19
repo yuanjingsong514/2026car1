@@ -1,168 +1,125 @@
 /**
  * @file    main.c
- * @brief   循迹小车 — 位置PD控制 + OLED显示 + 精简串口遥测
+ * @brief   陀螺仪航向保持闭环验证 — 看电机是否随 yaw 反应
  *
- * 上电等待2s后自动开始循迹。
+ *   验证目的: 把 MPU6050 的 yaw 接进电机闭环, 确认:
+ *     1) 陀螺仪数据真的能驱动电机
+ *     2) 方向是否正确 (车偏了能拉回 vs 越来越偏)
  *
- * 控制: 位置PD(微分先行) → PWM限幅+斜坡 → 弯道自动降速
+ *   交互 (与丝滑循迹版一致):
+ *     MENU  : 车不动。长按 PB16 >=1s 进 RUN (锁定当前航向 yaw=0)
+ *     RUN   : 航向保持闭环。长按 PB16 >=2s 停车回 MENU
  *
- * 串口遥测 (UART1 PB6=TX, 115200 8N1):
- *   上电2s内: 每500ms输出传感器自检
- *   运行后:   每200ms输出紧凑遥测帧
+ *   闭环 (每 5ms):
+ *     err   = 0 - yaw            (centidegree; yaw>0 车逆时针偏)
+ *     diff  = err * Kp           (纯 P, 先不加 D)
+ *     diff  限幅 [-DIFF_MAX, +DIFF_MAX]
+ *     left  = BASE_SPEED - diff   (顺时针偏 err>0 -> 左慢)
+ *     right = BASE_SPEED + diff   (顺时针偏 err>0 -> 右快 -> 逆时针回正)
+ *
+ *   ★ 方向 (按 memory 记录, 待实测确认):
+ *     err>0 (yaw<0 车顺时针偏) -> 需逆时针回正 -> 左慢右快
+ *     (2026-07-19 悬空实测修正: 原代码写反成左快右慢=正反馈, 已翻)
+ *
+ *   ★ 安全 (首次验证):
+ *     BASE_SPEED=80, DIFF_MAX=40 -> 左右轮永远在 [40,120] 区间,
+ *     恒向前低速, 不会反转冲飞; 即便方向反了也只是慢慢转圈。
+ *
+ *   OLED:
+ *     page0: ST:MENU/RUN  T:xxxxx  (目标航向)
+ *     page2: Y:xxxxxx               (当前 yaw)
+ *     page4: D:xxxx L:xxx R:xxx     (差速 / 左右 PWM)
+ *     page6: 提示
  */
 
 #include "system.h"
 #include "motor.h"
-#include "sensor.h"
-#include "uart_pid.h"
 #include "oled.h"
-#include "line_track.h"
+#include "mpu6050.h"
+#include "button.h"
 
 /*===========================================================================
  * 配置
  *===========================================================================*/
-#define POWERON_DELAY_MS        2000    /* 上电等待时间 (ms)              */
+#define BTN_HOLD_START_TICKS    200     /* MENU->RUN 长按 >=1s (200x5ms)   */
+#define BTN_HOLD_STOP_TICKS     400     /* RUN->MENU 长按 >=2s (400x5ms)   */
 
-/*===========================================================================
- * 全局遥测缓冲区 (static 避免栈溢出)
- *===========================================================================*/
-static char g_uart_buf[80];    /* 遥测帧缓冲区 (非栈) */
-static char g_ob[22];          /* OLED 格式化缓冲区    */
+#define BASE_SPEED              80      /* 基础前进速度 (低速, 首次验证)   */
+#define DIFF_MAX                40      /* 差速限幅 (防方向反了猛转)        */
 
-/*===========================================================================
- * UART 中断: 传感器数据接收 + 错误恢复
+/* Yaw PD 控制 (整数移位, 治 S 形振荡)
+ *   p = (err      * YKP_NUM) >> YKP_SHIFT   →  Kp = 1/4 = 0.25
+ *   d = ((err-el) * YKD_NUM) >> YKD_SHIFT   →  Kd = 3/8 = 0.375 (阻尼, 抑制过冲)
+ *   err=200(2度) → p=50, 限到 DIFF_MAX=40
  *
- * ★ 关键: 必须处理所有已使能/可能触发的中断源, 否则未清除的中断标志
- *        会导致中断风暴 → 系统锁死。
+ *   ★ 关键: 取消硬死区(原 YAW_DEADBAND), 改连续控制。
+ *     硬死区会让 diff 在阈值处突跳 → 自激极限环振荡(S形)。
+ *     小 err 自然产生小 diff, 连续平滑, 不跳变。 */
+#define YKP_NUM                 1
+#define YKP_SHIFT               2       /* Kp = 0.25                        */
+#define YKD_NUM                 3
+#define YKD_SHIFT               3       /* Kd = 0.375 (D 阻尼)              */
+
+/* 输出低通 (一阶 IIR, 平滑电机指令, 防每帧突变冲击)
+ *   diff_smooth += (diff - diff_smooth) * SMOOTH_NUM / 2^SMOOTH_SHIFT
+ *   alpha = 3/8 = 0.375 (约 2~3 帧收敛, 既平滑又不拖沓) */
+#define SMOOTH_NUM              3
+#define SMOOTH_SHIFT            3
+
+/* 软输出死区: 低通后 |diff| 太小视为噪声, 归零防微颤
+ *   (作用在最终输出上, 而非 err 上, 不会引发跳变振荡) */
+#define DIFF_OUT_DB             4
+
+/*===========================================================================
+ * 缓冲 / 工具
  *===========================================================================*/
-void UART1_IRQHandler(void)
+static char g_ob[22];
+
+/* PD 闭环状态 (跨帧保持, 进 RUN 时清零) */
+static int32_t s_last_err    = 0;       /* 上一帧 err (D 项用)              */
+static int32_t s_diff_smooth = 0;       /* 输出低通后的 diff                */
+
+static int32_t clamp_i32(int32_t v, int32_t lo, int32_t hi)
 {
-    uint32_t iidx = DL_UART_Main_getPendingInterrupt(PID_UART_INST);
-
-    switch (iidx) {
-    case DL_UART_MAIN_IIDX_RX:
-        /* 接收传感器数据 */
-        sensor_feed_byte(DL_UART_receiveData(PID_UART_INST));
-        break;
-
-    case DL_UART_MAIN_IIDX_TX:
-        /* TX 完成 — 关闭 TX 中断 (平时发送用忙等, 不依赖中断) */
-        DL_UART_disableInterrupt(PID_UART_INST, DL_UART_INTERRUPT_TX);
-        break;
-
-    case DL_UART_MAIN_IIDX_RX_TIMEOUT_ERROR:
-        /* 接收超时 — 清除标志即可 */
-        DL_UART_clearInterruptStatus(PID_UART_INST,
-            DL_UART_INTERRUPT_RX_TIMEOUT_ERROR);
-        break;
-
-    case DL_UART_MAIN_IIDX_OVERRUN_ERROR:
-        /* RX FIFO 溢出 — 读出残留数据 + 清标志, 防止锁死 */
-        DL_UART_clearInterruptStatus(PID_UART_INST,
-            DL_UART_INTERRUPT_OVERRUN_ERROR);
-        break;
-
-    case DL_UART_MAIN_IIDX_PARITY_ERROR:
-    case DL_UART_MAIN_IIDX_FRAMING_ERROR:
-    case DL_UART_MAIN_IIDX_BREAK_ERROR:
-    case DL_UART_MAIN_IIDX_NOISE_ERROR:
-        /* 通信错误 — 一律清除, 不让错误中断卡住系统 */
-        DL_UART_clearInterruptStatus(PID_UART_INST,
-            (DL_UART_INTERRUPT_PARITY_ERROR | DL_UART_INTERRUPT_FRAMING_ERROR |
-             DL_UART_INTERRUPT_BREAK_ERROR | DL_UART_INTERRUPT_NOISE_ERROR));
-        break;
-
-    default:
-        /* 未知中断源 — 清除 RX/TX/所有错误, 安全兜底 */
-        DL_UART_clearInterruptStatus(PID_UART_INST,
-            (DL_UART_INTERRUPT_RX | DL_UART_INTERRUPT_TX |
-             DL_UART_INTERRUPT_RX_TIMEOUT_ERROR |
-             DL_UART_INTERRUPT_OVERRUN_ERROR |
-             DL_UART_INTERRUPT_PARITY_ERROR |
-             DL_UART_INTERRUPT_FRAMING_ERROR |
-             DL_UART_INTERRUPT_BREAK_ERROR |
-             DL_UART_INTERRUPT_NOISE_ERROR));
-        break;
-    }
+    if (v > hi) return hi;
+    if (v < lo) return lo;
+    return v;
 }
 
-/*===========================================================================
- * fmt_i16 — 格式化 int16_t → buf, 右对齐4位+符号, 返回字节数
- *===========================================================================*/
 static uint8_t fmt_i16(char *buf, int16_t val)
 {
     uint8_t i = 0;
-    if (val < 0) { buf[i++] = '-'; val = -val; }
-    else         { buf[i++] = ' '; }
-    if (val >= 1000) buf[i++] = '0' + (val / 1000) % 10;
-    else             buf[i++] = ' ';
-    if (val >= 100)  buf[i++] = '0' + (val / 100)  % 10;
-    else             buf[i++] = ' ';
-    if (val >= 10)   buf[i++] = '0' + (val / 10)   % 10;
-    else             buf[i++] = ' ';
-    buf[i++] = '0' + (val % 10);
+    int16_t v = val;
+    if (v < 0) { buf[i++] = '-'; v = (int16_t)(-v); }
+    else       { buf[i++] = ' '; }
+    if (v >= 1000) buf[i++] = (char)('0' + (v / 1000) % 10);
+    else           buf[i++] = ' ';
+    if (v >= 100)  buf[i++] = (char)('0' + (v / 100)  % 10);
+    else           buf[i++] = ' ';
+    if (v >= 10)   buf[i++] = (char)('0' + (v / 10)   % 10);
+    else           buf[i++] = ' ';
+    buf[i++] = (char)('0' + (v % 10));
     return i;
 }
 
-/*===========================================================================
- * fmt_i32 — 格式化 int32_t → buf, 右对齐6位+符号 (编码器用)
- *===========================================================================*/
 static uint8_t fmt_i32(char *buf, int32_t val)
 {
     uint8_t i = 0;
-    if (val < 0) { buf[i++] = '-'; val = -val; }
-    else         { buf[i++] = ' '; }
-    if (val >= 100000) buf[i++] = '0' + (val / 100000) % 10;
-    else               buf[i++] = ' ';
-    if (val >= 10000)  buf[i++] = '0' + (val / 10000)  % 10;
-    else               buf[i++] = ' ';
-    if (val >= 1000)   buf[i++] = '0' + (val / 1000)   % 10;
-    else               buf[i++] = ' ';
-    if (val >= 100)    buf[i++] = '0' + (val / 100)    % 10;
-    else               buf[i++] = ' ';
-    if (val >= 10)     buf[i++] = '0' + (val / 10)     % 10;
-    else               buf[i++] = ' ';
-    buf[i++] = '0' + (val % 10);
+    int32_t v = val;
+    if (v < 0) { buf[i++] = '-'; v = -v; }
+    else       { buf[i++] = ' '; }
+    if (v >= 100000) buf[i++] = (char)('0' + (v / 100000) % 10);
+    else             buf[i++] = ' ';
+    if (v >= 10000)  buf[i++] = (char)('0' + (v / 10000)  % 10);
+    else             buf[i++] = ' ';
+    if (v >= 1000)   buf[i++] = (char)('0' + (v / 1000)   % 10);
+    else             buf[i++] = ' ';
+    if (v >= 100)    buf[i++] = (char)('0' + (v / 100)    % 10);
+    else             buf[i++] = ' ';
+    if (v >= 10)     buf[i++] = (char)('0' + (v / 10)     % 10);
+    else             buf[i++] = ' ';
+    buf[i++] = (char)('0' + (v % 10));
     return i;
-}
-
-/*===========================================================================
- * uart_putc — 发送单个字符 (忙等 TX FIFO 有空间)
- *
- * ★ 用 isTXFIFOFull 而非 transmitDataBlocking:
- *   - transmitDataBlocking 内部会开 TX 中断, 容易和 ISR 冲突
- *   - 直接写 TXDATA + 等 FIFO 有空间, 最简洁稳定
- *===========================================================================*/
-static void uart_putc(char c)
-{
-    while (DL_UART_isTXFIFOFull(PID_UART_INST)) { }
-    DL_UART_transmitData(PID_UART_INST, (uint8_t)c);
-}
-
-/*===========================================================================
- * uart_puts — 发送字符串
- *===========================================================================*/
-static void uart_puts(const char *s, uint8_t len)
-{
-    for (uint8_t i = 0; i < len; i++)
-        uart_putc(s[i]);
-}
-
-/*===========================================================================
- * uart_putnl — 发送换行
- *===========================================================================*/
-static void uart_putnl(void)
-{
-    uart_putc('\r');
-    uart_putc('\n');
-}
-
-/*===========================================================================
- * uart_putstr — 发送 null-terminated 字符串
- *===========================================================================*/
-static void uart_putstr(const char *s)
-{
-    while (*s) uart_putc(*s++);
 }
 
 /*===========================================================================
@@ -172,176 +129,138 @@ int main(void)
 {
     SYSCFG_DL_init();
     motor_start();
-    sensor_init();
-#if 0
-    /* ★ 编码器中断已禁用 — 故障定位:
-     *   现象: 电机一转串口打印就停 (上电自检阶段电机不转时串口正常)。
-     *   原因: MG513 编码器 330PPR, 高速转动 + PWM 噪声会在 PB18/PB21
-     *         产生极高频率中断, GROUP2_IRQHandler 抢占主循环, 导致
-     *         串口发送被饿死甚至触发 HardFault。
-     *   当前编码器未接入控制环 (line_track.c 只用位置PD), 禁用对循迹零影响。
-     *   确诊后如需重新启用, 将 #if 0 改回 #if 1。 */
-    encoder_interrupt_init();
-#endif
-
-    /* 使能 UART RX 中断 (传感器)
-     * ★ 只使能 RX, 其它中断源 (TX/RT/错误) 在 ISR 中兜底清除 */
-    DL_UART_enableInterrupt(PID_UART_INST, DL_UART_INTERRUPT_RX);
-    NVIC_ClearPendingIRQ(PID_UART_INST_INT_IRQN);
-    NVIC_EnableIRQ(PID_UART_INST_INT_IRQN);
-
-    /* OLED 初始化 */
     oled_init();
+    button_init();
 
-    /* 循迹控制器初始化 */
-    line_track_init();
+    oled_show_string(0, 0, " YAW HOLD TEST   ");
+    oled_show_string(2, 0, " KEEP STILL...   ");
+    oled_show_string(4, 0, " CALIBRATING     ");
+    oled_show_string(6, 0, "                 ");
 
-    /* 上电启动消息 */
-    oled_show_string(0, 0, "LINE TRACK PD    ");
-    oled_show_string(2, 0, " BASE SPEED:200  ");
-    oled_show_string(4, 0, "Kp=.375 Kd=1.0   ");
-    oled_show_string(6, 0, " STARTING...     ");
+    mpu6050_init();              /* 阻塞校准 ~1s, 须静止 */
+    mpu6050_reset_yaw();         /* 清零起步 */
 
-    /*═══════════════════════════════════════════════════════════════
-     * 阶段 1: 上电自检 (2s)
-     *   每 500ms: S,blackcnt,[12bit],pos,encL,encR
-     *═══════════════════════════════════════════════════════════════*/
-    uart_putstr("SELFCHECK START\r\n");
+    /* MENU 首屏 */
+    oled_show_string(0, 0, " MENU HOLD=GO    ");
+    oled_show_string(2, 0, " Y:              ");
+    oled_show_string(4, 0, " HOLD 1s TO RUN  ");
+    oled_show_string(6, 0, " MPU OK          ");
 
-    uint16_t wait_ms = 0;
-    uint16_t selfchk = 0;
+    uint8_t  phase      = 0;     /* 0=MENU, 1=RUN                    */
+    uint16_t hold_ticks = 0;
+    uint16_t disp_tick  = 0;
 
-    while (wait_ms < POWERON_DELAY_MS) {
-        delay_cycles(CPUCLK_FREQ / 200);   /* 5ms */
-        wait_ms += 5;
-        selfchk++;
-
-        if (selfchk >= 100) {
-            selfchk = 0;
-
-            uint8_t n = 0;
-            g_uart_buf[n++] = 'S';
-            g_uart_buf[n++] = ',';
-
-            /* blackcnt */
-            uint8_t bc = sensor_get_black_count();
-            if (bc >= 10) g_uart_buf[n++] = '0' + (bc / 10);
-            else          g_uart_buf[n++] = '0';
-            g_uart_buf[n++] = '0' + (bc % 10);
-            g_uart_buf[n++] = ',';
-
-            /* [12bit] */
-            g_uart_buf[n++] = '[';
-            for (uint8_t s = 0; s < 12; s++)
-                g_uart_buf[n++] = sensor_get_raw(s) ? '1' : '0';
-            g_uart_buf[n++] = ']';
-            g_uart_buf[n++] = ',';
-
-            /* position */
-            int16_t raw_pos = sensor_get_last_position();
-            n += fmt_i16(g_uart_buf + n, raw_pos);
-
-            /* enc */
-            g_uart_buf[n++] = ',';
-            n += fmt_i32(g_uart_buf + n, g_enc_left_count);
-            g_uart_buf[n++] = ',';
-            n += fmt_i32(g_uart_buf + n, g_enc_right_count);
-
-            g_uart_buf[n++] = '\r';
-            g_uart_buf[n++] = '\n';
-            uart_puts(g_uart_buf, n);
-        }
-    }
-
-    uart_putstr("SELFCHECK DONE\r\n");
-    uart_putstr("TRACK\r\n");
-
-    /*═══════════════════════════════════════════════════════════════
-     * 阶段 2: 循迹运行
-     *
-     *   每 200ms 输出紧凑遥测:
-     *   T,pos,base,diff,left,right,P,D,lost,encL,encR,[11s],bc
-     *
-     *   字段: pos=位置(-550~550) base=基础速度(200) diff=PD差速量
-     *         left/right=实际PWM P=P项(整数移位) D=D项(整数移位)
-     *         lost=丢线 encL/encR=编码器 [12s]=传感器二进制 bc=黑线数
-     *
-     *   约 70~75 字节/帧, 115200下 ~6.5ms 发完,
-     *   不会阻塞下一个 5ms 控制周期太久。
-     *═══════════════════════════════════════════════════════════════*/
-    uint16_t tick = 0;
-    int16_t  pos = 0, left = 0, right = 0;
+    /* 闭环遥测 (OLED 显示用) */
+    int32_t  cur_yaw  = 0;
+    int32_t  cur_diff = 0;
+    int16_t  cur_left = 0;
+    int16_t  cur_right= 0;
 
     while (1) {
-        /*=== 循迹控制 ===*/
-        line_track_run();
-        pos   = g_telem_pos;
-        left  = g_telem_left;
-        right = g_telem_right;
+        delay_cycles(CPUCLK_FREQ / 200);   /* 5ms 节拍 */
 
-        /*=== 每 200ms: OLED + UART 遥测 ===*/
-        tick++;
-        if (tick >= 40) {
-            tick = 0;
+        /* ★ yaw 积分始终更新 (MENU/RUN 都更, 方便 MENU 态看 yaw) */
+        mpu6050_yaw_update();
 
-            /*--- OLED ---*/
-            g_ob[0] = 'P'; g_ob[1] = 'O'; g_ob[2] = 'S'; g_ob[3] = ':';
-            fmt_i16(g_ob + 4, pos);
-            g_ob[9]  = ' ';
-            g_ob[10] = 0;
-            oled_show_string(2, 0, g_ob);
+        bool down = button_is_down();
 
-            g_ob[0] = 'L'; g_ob[1] = ':';
-            fmt_i16(g_ob + 2, left);
-            g_ob[7] = ' ';
-            g_ob[8] = 'R'; g_ob[9] = ':';
-            fmt_i16(g_ob + 10, right);
-            g_ob[15] = ' ';
-            g_ob[16] = 0;
-            oled_show_string(4, 0, g_ob);
+        if (phase == 0) {
+            /*=== MENU: 车不动 ===*/
+            motor_set_both(0, 0);
 
-            /*--- UART 遥测 (紧凑格式) ---*/
-            int16_t dbg_p, dbg_d, dbg_base, dbg_diff;
-            uint8_t dbg_lost;
-
-            line_track_get_debug(&dbg_p, &dbg_d, &dbg_base, &dbg_diff, &dbg_lost);
-
-            uint8_t n = 0;
-
-            /* T,pos,base,diff,left,right,P,D,lost,encL,encR,[12s],bc */
-            g_uart_buf[n++] = 'T';
-
-            g_uart_buf[n++] = ','; n += fmt_i16(g_uart_buf + n, pos);
-            g_uart_buf[n++] = ','; n += fmt_i16(g_uart_buf + n, dbg_base);
-            g_uart_buf[n++] = ','; n += fmt_i16(g_uart_buf + n, dbg_diff);
-            g_uart_buf[n++] = ','; n += fmt_i16(g_uart_buf + n, left);
-            g_uart_buf[n++] = ','; n += fmt_i16(g_uart_buf + n, right);
-            g_uart_buf[n++] = ','; n += fmt_i16(g_uart_buf + n, dbg_p);
-            g_uart_buf[n++] = ','; n += fmt_i16(g_uart_buf + n, dbg_d);
-            g_uart_buf[n++] = ','; g_uart_buf[n++] = dbg_lost ? '1' : '0';
-            g_uart_buf[n++] = ','; n += fmt_i32(g_uart_buf + n, g_enc_left_count);
-            g_uart_buf[n++] = ','; n += fmt_i32(g_uart_buf + n, g_enc_right_count);
-
-            /* [12bit] — 紧凑, 无空格 */
-            g_uart_buf[n++] = ','; g_uart_buf[n++] = '[';
-            for (uint8_t s = 0; s < 12; s++)
-                g_uart_buf[n++] = sensor_get_raw(s) ? '1' : '0';
-            g_uart_buf[n++] = ']';
-
-            /* blackcnt */
-            g_uart_buf[n++] = ','; {
-                uint8_t bc = sensor_get_black_count();
-                if (bc >= 10) g_uart_buf[n++] = '0' + (bc / 10);
-                else          g_uart_buf[n++] = '0';
-                g_uart_buf[n++] = '0' + (bc % 10);
+            if (down) {
+                if (++hold_ticks >= BTN_HOLD_START_TICKS) {
+                    /* 进 RUN: 锁定当前航向 (yaw 清零作目标)
+                     *   同时清 PD 状态, 防上次残留/首帧 D 冲击 */
+                    mpu6050_reset_yaw();
+                    s_last_err    = 0;
+                    s_diff_smooth = 0;
+                    cur_yaw   = 0;
+                    cur_diff  = 0;
+                    cur_left  = 0;
+                    cur_right = 0;
+                    phase      = 1;
+                    hold_ticks = 0;
+                    disp_tick  = 0;
+                }
+            } else {
+                hold_ticks = 0;
             }
+        } else {
+            /*=== RUN: 航向保持 PD 闭环 + 输出低通 ===*/
+            cur_yaw = mpu6050_get_yaw();
+            int32_t err = 0 - cur_yaw;                /* 目标=0 */
 
-            g_uart_buf[n++] = '\r';
-            g_uart_buf[n++] = '\n';
-            uart_puts(g_uart_buf, n);
+            /* P + D (连续控制, 无硬死区 → 不产生极限环) */
+            int32_t p = (err >> YKP_SHIFT) * YKP_NUM;             /* Kp=0.25 */
+            int32_t d = (((err - s_last_err) * YKD_NUM) >> YKD_SHIFT); /* Kd=0.375 */
+            s_last_err = err;
+            int32_t diff = clamp_i32(p + d, -DIFF_MAX, DIFF_MAX);
+
+            /* 输出低通 (一阶 IIR) */
+            s_diff_smooth += ((diff - s_diff_smooth) * SMOOTH_NUM) >> SMOOTH_SHIFT;
+
+            /* 软输出死区 (防极小 diff 微颤, 不影响大偏差修正) */
+            int32_t out = s_diff_smooth;
+            if (out < DIFF_OUT_DB && out > -DIFF_OUT_DB) out = 0;
+
+            /* err>0 (yaw<0 车顺时针偏) -> 左慢右快 -> 逆时针回正 */
+            cur_left  = (int16_t)(BASE_SPEED - out);
+            cur_right = (int16_t)(BASE_SPEED + out);
+            cur_diff  = out;
+
+            motor_set_both(cur_left, cur_right);
+
+            /* 长按 >=2s 停车回 MENU */
+            if (down) {
+                if (++hold_ticks >= BTN_HOLD_STOP_TICKS) {
+                    motor_set_both(0, 0);
+                    phase      = 0;
+                    hold_ticks = 0;
+                    oled_show_string(0, 0, " MENU HOLD=GO    ");
+                    oled_show_string(4, 0, " HOLD 1s TO RUN  ");
+                    oled_show_string(6, 0, " STOPPED         ");
+                }
+            } else {
+                hold_ticks = 0;
+            }
         }
 
-        /*=== 5ms 延时 ===*/
-        delay_cycles(CPUCLK_FREQ / 200);
+        /*=== OLED: 每 200ms ===*/
+        if (++disp_tick >= 40) {
+            disp_tick = 0;
+
+            /* page0: 状态 + 目标 */
+            if (phase == 0) {
+                oled_show_string(0, 0, " MENU T:     0   ");
+            } else {
+                oled_show_string(0, 0, " RUN  T:     0   ");
+            }
+
+            /* page2: 当前 yaw */
+            g_ob[0]='Y'; g_ob[1]=':';
+            (void)fmt_i32(g_ob + 2, mpu6050_get_yaw());
+            g_ob[8]=' '; g_ob[9]=' '; g_ob[10]=' '; g_ob[11]=' ';
+            g_ob[12]=' '; g_ob[13]=' '; g_ob[14]=' '; g_ob[15]=' ';
+            g_ob[16]=0;
+            oled_show_string(2, 0, g_ob);
+
+            /* page4: 差速 + 左右 PWM (RUN 态有意义) */
+            g_ob[0]='D'; g_ob[1]=':';
+            (void)fmt_i16(g_ob + 2, (int16_t)cur_diff);
+            g_ob[7]=' ';
+            g_ob[8]='L'; g_ob[9]=':';
+            (void)fmt_i16(g_ob + 10, cur_left);
+            g_ob[15]=' '; g_ob[16]=0;
+            oled_show_string(4, 0, g_ob);
+
+            /* page6: 右 PWM + 提示 */
+            g_ob[0]='R'; g_ob[1]=':';
+            (void)fmt_i16(g_ob + 2, cur_right);
+            g_ob[7]=' '; g_ob[8]=' '; g_ob[9]=' '; g_ob[10]=' ';
+            g_ob[11]=' '; g_ob[12]=' '; g_ob[13]=' '; g_ob[14]=' ';
+            g_ob[15]=' '; g_ob[16]=0;
+            oled_show_string(6, 0, g_ob);
+        }
     }
 }
