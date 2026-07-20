@@ -44,19 +44,21 @@
 #define BTN_HOLD_START_TICKS    200     /* MENU->RUN 长按 >=1s (200x5ms)   */
 #define BTN_HOLD_STOP_TICKS     400     /* RUN->MENU 长按 >=2s (400x5ms)   */
 
-#define BASE_SPEED              80      /* 基础前进速度 (低速, 首次验证)   */
+#define BASE_SPEED              110     /* 基础前进速度 (原 80, 提速验证)   */
 #define DIFF_MAX                40      /* 差速限幅 (防方向反了猛转)        */
 
 /* Yaw PD 控制 (整数移位, 治 S 形振荡)
- *   p = (err      * YKP_NUM) >> YKP_SHIFT   →  Kp = 1/4 = 0.25
+ *   p = (err      * YKP_NUM) >> YKP_SHIFT   →  Kp = 1/8 = 0.125
  *   d = ((err-el) * YKD_NUM) >> YKD_SHIFT   →  Kd = 3/8 = 0.375 (阻尼, 抑制过冲)
- *   err=200(2度) → p=50, 限到 DIFF_MAX=40
+ *   err=200(2度) → p=25, 限到 DIFF_MAX=40
  *
  *   ★ 关键: 取消硬死区(原 YAW_DEADBAND), 改连续控制。
  *     硬死区会让 diff 在阈值处突跳 → 自激极限环振荡(S形)。
- *     小 err 自然产生小 diff, 连续平滑, 不跳变。 */
+ *     小 err 自然产生小 diff, 连续平滑, 不跳变。
+ *   ★ 2026-07-20: 死区改平滑过渡后仍有小幅频繁抖 → 判为 Kp 略超临界,
+ *     Kp 0.25→0.125 减半降环增益压振荡 (单变量验证)。 */
 #define YKP_NUM                 1
-#define YKP_SHIFT               2       /* Kp = 0.25                        */
+#define YKP_SHIFT               3       /* Kp = 0.125 (原 0.25, 减半治小幅振荡) */
 #define YKD_NUM                 3
 #define YKD_SHIFT               3       /* Kd = 0.375 (D 阻尼)              */
 
@@ -66,8 +68,10 @@
 #define SMOOTH_NUM              3
 #define SMOOTH_SHIFT            3
 
-/* 软输出死区: 低通后 |diff| 太小视为噪声, 归零防微颤
- *   (作用在最终输出上, 而非 err 上, 不会引发跳变振荡) */
+/* 软输出死区 (平滑过渡版, 治 0 附近左右摆极限环):
+ *   旧版硬切零: |out|<DB 突变归零 → diff 在阈值处突跳
+ *              → 0 附近"偏一点不纠→出死区猛纠→过冲→反向"自激振荡
+ *   新版平滑:   |out|>DB 扣死区宽度, |out|<DB 归零 → 连续无跳变 */
 #define DIFF_OUT_DB             4
 
 /*===========================================================================
@@ -200,9 +204,13 @@ int main(void)
             /* 输出低通 (一阶 IIR) */
             s_diff_smooth += ((diff - s_diff_smooth) * SMOOTH_NUM) >> SMOOTH_SHIFT;
 
-            /* 软输出死区 (防极小 diff 微颤, 不影响大偏差修正) */
+            /* 软输出死区 (平滑过渡, 不突跳 → 断极限环)
+             *   |out|>DB: 扣死区宽度 (线性连续, 无跳变)
+             *   |out|<DB: 归零 (防极小 diff 微颤) */
             int32_t out = s_diff_smooth;
-            if (out < DIFF_OUT_DB && out > -DIFF_OUT_DB) out = 0;
+            if (out > DIFF_OUT_DB)       out -= DIFF_OUT_DB;
+            else if (out < -DIFF_OUT_DB) out += DIFF_OUT_DB;
+            else                         out = 0;
 
             /* err>0 (yaw<0 车顺时针偏) -> 左慢右快 -> 逆时针回正 */
             cur_left  = (int16_t)(BASE_SPEED - out);
