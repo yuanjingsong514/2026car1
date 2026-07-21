@@ -51,11 +51,15 @@
 
 /* ★ 全白边走边转角度环 (持续向最近 90° 档 0/±90/±180 修正, 不停车)
  *
- *   全白时每帧 target = nearest_90(yaw), 车保持前进 (WHITE_SPEED=150),
+ *   全白时每帧 target = nearest_90(yaw), 车保持前进 (WHITE_SPEED=220),
  *   用前进差速转向修正到最近标准朝向 (0 / ±90 / ±180)。
  *   "最近调整": yaw 离哪个 90° 档近就归哪个 (nearest_90 自动)。
  *   ★ 不锁目标不停车: target 随 yaw 动态更新, 车转到哪修到哪附近。 */
-#define WHITE_SPEED             150     /* 全白边走边转基础速度 (降速防打滑)  */
+#define WHITE_SPEED             220     /* 全白边走边转基础速度 (与循迹LINE_BASE_SPEED一致) */
+
+/* ★ 直线模式全白目标: 就近三选 {0, +182, -182}
+ *   yaw 离 0 近→转0(不转), 离+182近→转+182, 离-182近→转-182。 */
+#define LINE_TARGET_DEG         182.0f  /* 直线模式全白目标角 (±182, 加0三选) */
 
 /* ★ 全白专用角度环参数 (浮点度, 照参考工程 TI_Car)
  *   turn = Kp·err + Kd·(-rate_dps)
@@ -77,6 +81,20 @@
 #define WHITE_STABLE_TICKS      200     /* 连续200帧(1s)真正稳定才 reset yaw */
 #define WHITE_STABLE_ERR_DEG    0.5f    /* 稳定判定 err 阈值 (比死区严, 0.5°) */
 #define WHITE_STABLE_RATE_DPS   3.0f    /* 稳定判定 角速度阈值 (车真停转, 3°/s) */
+
+/*===========================================================================
+ * ★ 8字模式 (FIG8) — 全白停车原地转 ±235° (就近选) 再继续循迹
+ *
+ *   8字过 gap 动作: 循迹中全白 → 停车 → 原地转(左右反向)到 ±235°
+ *   就近选: 当前 yaw 离 +235 近转 +235, 离 -235 近转 -235。
+ *   转到位 (|err|<PIVOT_DONE_DEG) → 继续循迹 (等黑线)。
+ *===========================================================================*/
+#define FIG8_TARGET_DEG         235.0f  /* 8字目标角 (±235, 就近选) */
+#define FIG8_PIVOT_SPEED        130     /* 原地转基础速度 (左右反向±PD) */
+#define FIG8_PIVOT_KP           3.0f    /* 原地转 P 增益 (度→PWM) */
+#define FIG8_PIVOT_KD           0.4f    /* 原地转 D 增益 (°/s→PWM) */
+#define FIG8_PIVOT_DIFF_MAX     100     /* 原地转差速限幅 */
+#define FIG8_PIVOT_DONE_DEG     2.0f    /* 原地转到位阈值 (|err|<2°算完成) */
 
 /* Yaw PD 控制 (整数移位, 治 S 形振荡)
  *   p = (err      * YKP_NUM) >> YKP_SHIFT   →  Kp = 1/8 = 0.125
@@ -160,6 +178,16 @@ static float   s_diff_smooth_f = 0.0f;  /* 输出低通后的 turn (float)      
 static uint8_t s_was_lost    = 1;       /* 上一帧是否全白(1=全白/初值), 切换防冲击 */
 static uint16_t s_stable_ticks = 0;     /* err 连续在死区内的帧数 (稳定校准用) */
 
+/* ★ 模式系统 (MENU 短按切换): 直线循迹 vs 8字 */
+typedef enum { MODE_LINE = 0, MODE_FIG8 = 1 } run_mode_t;
+static run_mode_t s_run_mode = MODE_LINE;   /* 当前运行模式 (MENU 选中) */
+
+/* ★ 8字模式子状态 (全白→原地转±235→继续) */
+typedef enum { F8_DRIVE = 0, F8_PIVOT = 1 } fig8_state_t;
+static fig8_state_t s_fig8_state = F8_DRIVE;  /* 8字当前子状态 */
+static float   s_fig8_target  = 0.0f;         /* 8字原地转目标 (±235 就近选) */
+static uint8_t s_fig8_pivot_active = 0;       /* 当前是否在原地转 (0=否) */
+
 /* (全白边走边转版: 无状态机, 每帧直接 nearest_90(yaw) 当目标, 不需 stage/frames/target) */
 
 static int32_t clamp_i32(int32_t v, int32_t lo, int32_t hi)
@@ -200,6 +228,34 @@ static float wrap180(float deg)
     while (deg > 180.0f)  deg -= 360.0f;
     while (deg <= -180.0f) deg += 360.0f;
     return deg;
+}
+
+/* nearest_235 — 就近选 ±235° (固定两个值, 不做模360归一化)
+ *   当前 yaw 离 +235 近返回 +235, 离 -235 近返回 -235。
+ *   例: yaw=100 → 离+235(差135) 离-235(差335) → 返回+235
+ *       yaw=-100 → 离-235(差135) 离+235(差335) → 返回-235
+ *       yaw=300 → 离+235(差65) → 返回+235
+ *   ★ 用绝对差判断, 不归一化角度 (用户要固定±235两个值)。 */
+static float nearest_235(float yaw_deg)
+{
+    float d_pos = (yaw_deg >= FIG8_TARGET_DEG) ? (yaw_deg - FIG8_TARGET_DEG) : (FIG8_TARGET_DEG - yaw_deg);
+    float d_neg = (yaw_deg >= -FIG8_TARGET_DEG) ? (yaw_deg + FIG8_TARGET_DEG) : (-FIG8_TARGET_DEG - yaw_deg);
+    return (d_pos <= d_neg) ? FIG8_TARGET_DEG : -FIG8_TARGET_DEG;
+}
+
+/* nearest_line_target — 直线模式全白目标: 就近三选 {0, +182, -182}
+ *   yaw 离 0 最近→返回0, 离+182最近→返回+182, 离-182最近→返回-182。
+ *   例: yaw=10→0(不转), yaw=100→+182, yaw=-100→-182, yaw=300→0(差60) */
+static float nearest_181(float yaw_deg)
+{
+    /* 三个候选: 0, +LINE_TARGET_DEG, -LINE_TARGET_DEG, 取绝对差最小者 */
+    float d_zero = (yaw_deg >= 0.0f) ? yaw_deg : -yaw_deg;
+    float d_pos  = (yaw_deg >= LINE_TARGET_DEG) ? (yaw_deg - LINE_TARGET_DEG) : (LINE_TARGET_DEG - yaw_deg);
+    float d_neg  = (yaw_deg >= -LINE_TARGET_DEG) ? (yaw_deg + LINE_TARGET_DEG) : (-LINE_TARGET_DEG - yaw_deg);
+
+    if (d_pos <= d_neg && d_pos <= d_zero) return LINE_TARGET_DEG;
+    if (d_neg <= d_pos && d_neg <= d_zero) return -LINE_TARGET_DEG;
+    return 0.0f;
 }
 
 /* fmt_float_deg — 浮点度 → buf (左对齐, 1位小数), 返回字节数
@@ -309,11 +365,17 @@ int main(void)
         mpu6050_yaw_update();
 
         bool down = button_is_down();
+        bool pressed = button_check_press();   /* 短按单次触发 (MENU 切模式用) */
 
         if (phase == 0) {
             /*=== MENU: 车不动 ===*/
             motor_set_both(0, 0);
 
+            /* 短按切换模式: 直线 ↔ 8字 */
+            if (pressed) {
+                s_run_mode = (s_run_mode == MODE_LINE) ? MODE_FIG8 : MODE_LINE;
+                hold_ticks = 0;   /* 切模式时清长按计时 */
+            }
             if (down) {
                 if (++hold_ticks >= BTN_HOLD_START_TICKS) {
                     /* 进 RUN: 锁定当前航向 (yaw 清零作目标)
@@ -322,6 +384,8 @@ int main(void)
                     s_last_err    = 0;
                     s_diff_smooth_f = 0.0f;
                     s_was_lost    = 1;     /* 假设起步可能全白, 让首次全白分支正常进 */
+                    s_fig8_state  = F8_DRIVE;   /* 8字从循迹起步 */
+                    s_fig8_pivot_active = 0;
                     cur_yaw   = 0.0f;
                     cur_diff  = 0;
                     cur_left  = 0;
@@ -339,12 +403,17 @@ int main(void)
 
             if (bc > 0) {
                 /*--- 黑线: 循迹主导 (line_track_run 内部写电机) ---*/
-                /* ★ 从全白刚进黑线 (s_was_lost==1): 清零 yaw, 重新建立航向基准。
-                 *   车在全白时转过角度环, 进黑线那一刻把当前朝向设为新 0°,
-                 *   后续循迹/下一次全白都基于这个新基准。 */
+                /* ★ 从全白刚进黑线 (s_was_lost==1): 按模式处理 */
                 if (s_was_lost == 1) {
-                    mpu6050_reset_yaw();
-                    s_stable_ticks = 0;
+                    if (s_run_mode == MODE_LINE) {
+                        /* 直线模式: 清零 yaw 重建航向基准 */
+                        mpu6050_reset_yaw();
+                        s_stable_ticks = 0;
+                    } else {
+                        /* 8字模式: 退出原地转, 回到循迹 (不清零 yaw, 保留 235° 累积) */
+                        s_fig8_state = F8_DRIVE;
+                        s_fig8_pivot_active = 0;
+                    }
                 }
                 line_track_run();
                 cur_left  = g_telem_left;
@@ -355,54 +424,81 @@ int main(void)
                 /* 循迹态: 不需要 s_last_err (微分已改用角速度), 只标记非全白 */
                 s_was_lost = 0;
             } else {
-                /*--- 全白: 边走边转, 持续向最近 90° 档 (0/±90/±180) 修正 ---
-                 *   不停车不锁定, 每帧 target = nearest_90(yaw), 车保持前进
-                 *   (降速 150), 用差速转向修正到最近标准朝向。
-                 *   ★ 目标每帧动态更新: 车转到哪就向那附近的档修, 无 STOP/TURN/DONE。 */
-                if (s_was_lost == 0) {
-                    /* 刚从循迹切到全白: 清 PD 状态防跨循迹残留冲击 */
-                    s_last_err       = 0;
-                    s_diff_smooth_f  = 0.0f;
-                    s_was_lost       = 1;
-                }
+                /*--- 全白: 按模式分发 ---*/
+                if (s_run_mode == MODE_FIG8) {
+                    /*=== 8字模式: 全白停车 → 原地转 ±235° → 继续 ===*/
+                    if (s_was_lost == 0) {
+                        /* 刚进全白: 停车, 锁定就近 ±235° 目标, 进原地转 */
+                        s_fig8_target = nearest_235(mpu6050_get_yaw());
+                        s_fig8_state  = F8_PIVOT;
+                        s_fig8_pivot_active = 1;
+                        s_diff_smooth_f = 0.0f;
+                        s_was_lost = 1;
+                    }
 
-                cur_yaw = mpu6050_get_yaw();
-                float target = nearest_90(cur_yaw);      /* 每帧重算最近 90° 档 (度) */
-                float err = wrap180(target - cur_yaw);   /* ★ wrap 到 ±180° 治跨边界乱转 */
+                    if (s_fig8_state == F8_PIVOT) {
+                        /* 原地转到 s_fig8_target (左右反向 PD) */
+                        cur_yaw = mpu6050_get_yaw();
+                        float err = wrap180(s_fig8_target - cur_yaw);
+                        float rate_dps = (float)mpu6050_get_rate() / RATE_LSB_PER_DPS;
+                        float turn = FIG8_PIVOT_KP * err - FIG8_PIVOT_KD * rate_dps;
+                        if (turn >  FIG8_PIVOT_DIFF_MAX) turn =  FIG8_PIVOT_DIFF_MAX;
+                        if (turn < -FIG8_PIVOT_DIFF_MAX) turn = -FIG8_PIVOT_DIFF_MAX;
+                        s_diff_smooth_f += SMOOTH_ALPHA * (turn - s_diff_smooth_f);
+                        float out = s_diff_smooth_f;
 
-                /* ★ 角度环 PD (浮点度, 照参考工程)
-                 *   P = Kp · err            (度→PWM)
-                 *   D = -Kd · rate_dps      (角速度反向抑制, °/s→PWM)
-                 *   rate_dps = rate_LSB / 131 (±250°/s 量程) */
-                float rate_dps = (float)mpu6050_get_rate() / RATE_LSB_PER_DPS;
-                float turn = WHITE_KP * err - WHITE_KD * rate_dps;
-                /* 限幅 */
-                if (turn >  WHITE_DIFF_MAX) turn =  WHITE_DIFF_MAX;
-                if (turn < -WHITE_DIFF_MAX) turn = -WHITE_DIFF_MAX;
-
-                /* ★ 稳定后动态校准 (改严格: err<1° 且 角速度<3°/s 连续1秒才 reset)
-                 *   原 2°死区+0.1s 太宽, 车转动经过死区就误判稳定→reset→停止修正→车身斜着出去。
-                 *   现要求 err 很小 且 车真的停转(角速度小) 持续1秒才算稳定归位。 */
-                if (err <= WHITE_STABLE_ERR_DEG && err >= -WHITE_STABLE_ERR_DEG
-                    && rate_dps < WHITE_STABLE_RATE_DPS && rate_dps > -WHITE_STABLE_RATE_DPS) {
-                    if (++s_stable_ticks >= WHITE_STABLE_TICKS) {
-                        mpu6050_reset_yaw();      /* 真正稳定归位, yaw 清零 */
-                        s_stable_ticks = 0;
+                        /* 到位判定: |err|<阈值 → 停车, 等黑线继续循迹 */
+                        if (err <= FIG8_PIVOT_DONE_DEG && err >= -FIG8_PIVOT_DONE_DEG) {
+                            motor_set_both(0, 0);
+                            cur_left = 0; cur_right = 0; cur_diff = 0;
+                            /* 不清 yaw, 不退出 PIVOT — 保持停车直到黑线出现 */
+                        } else {
+                            /* 原地转: 左右反向 left=+out right=-out (车不动原地转) */
+                            cur_left  = (int16_t)( FIG8_PIVOT_SPEED + out);
+                            cur_right = (int16_t)(-FIG8_PIVOT_SPEED + out);
+                            cur_diff  = (int16_t)out;
+                            motor_set_both(cur_left, cur_right);
+                        }
+                    } else {
+                        /* F8_DRIVE 但当前全白 (不该发生, 兜底停车) */
+                        motor_set_both(0, 0);
+                        cur_left = 0; cur_right = 0; cur_diff = 0;
                     }
                 } else {
-                    s_stable_ticks = 0;           /* 出稳定区, 重新计时 */
+                    /*=== 直线模式: 边走边转, 持续向最近 90° 档 (0/±90/±180) 修正 ===*/
+                    if (s_was_lost == 0) {
+                        s_last_err       = 0;
+                        s_diff_smooth_f  = 0.0f;
+                        s_was_lost       = 1;
+                    }
+
+                    cur_yaw = mpu6050_get_yaw();
+                    float target = nearest_181(cur_yaw);   /* 直线模式: 就近 ±181° */
+                    float err = wrap180(target - cur_yaw);
+                    float rate_dps = (float)mpu6050_get_rate() / RATE_LSB_PER_DPS;
+                    float turn = WHITE_KP * err - WHITE_KD * rate_dps;
+                    if (turn >  WHITE_DIFF_MAX) turn =  WHITE_DIFF_MAX;
+                    if (turn < -WHITE_DIFF_MAX) turn = -WHITE_DIFF_MAX;
+
+                    /* 稳定后动态校准 (err<0.5° 且 角速度<3°/s 持续1秒才 reset) */
+                    if (err <= WHITE_STABLE_ERR_DEG && err >= -WHITE_STABLE_ERR_DEG
+                        && rate_dps < WHITE_STABLE_RATE_DPS && rate_dps > -WHITE_STABLE_RATE_DPS) {
+                        if (++s_stable_ticks >= WHITE_STABLE_TICKS) {
+                            mpu6050_reset_yaw();
+                            s_stable_ticks = 0;
+                        }
+                    } else {
+                        s_stable_ticks = 0;
+                    }
+
+                    s_diff_smooth_f += SMOOTH_ALPHA * (turn - s_diff_smooth_f);
+                    float out = s_diff_smooth_f;
+
+                    cur_left  = (int16_t)(WHITE_SPEED - out);
+                    cur_right = (int16_t)(WHITE_SPEED + out);
+                    cur_diff  = (int16_t)out;
+                    motor_set_both(cur_left, cur_right);
                 }
-
-                /* 输出低通 (一阶 IIR, float) */
-                s_diff_smooth_f += SMOOTH_ALPHA * (turn - s_diff_smooth_f);
-                float out = s_diff_smooth_f;
-
-                /* 边走边转: 前进差速 left=base-out, right=base+out */
-                cur_left  = (int16_t)(WHITE_SPEED - out);
-                cur_right = (int16_t)(WHITE_SPEED + out);
-                cur_diff  = (int16_t)out;
-
-                motor_set_both(cur_left, cur_right);
             }
 
             /* 长按 >=2s 停车回 MENU */
@@ -424,13 +520,20 @@ int main(void)
         if (++disp_tick >= 40) {
             disp_tick = 0;
 
-            /* page0: 状态 (V2=版本标记, 烧对会显示 V2) */
+            /* page0: 模式 + 状态 */
             if (phase == 0) {
-                oled_show_string(0, 0, " MENU V2 HOLD=GO ");
+                /* MENU: 显示当前选中模式 */
+                if (s_run_mode == MODE_FIG8) {
+                    oled_show_string(0, 0, " MENU FIG8 HOLD= ");
+                } else {
+                    oled_show_string(0, 0, " MENU LINE HOLD= ");
+                }
+            } else if (s_run_mode == MODE_FIG8 && s_fig8_pivot_active) {
+                oled_show_string(0, 0, " F8   PIVOT 235  ");  /* 8字原地转 */
             } else if (!s_was_lost) {
                 oled_show_string(0, 0, " RUN  TRK(line)  ");
             } else {
-                oled_show_string(0, 0, " RUN  YAW->90    ");  /* 全白向最近90°档转 */
+                oled_show_string(0, 0, " RUN  YAW->90    ");  /* 直线全白 */
             }
 
             /* page2: 当前 yaw (度, float, 左对齐) */
@@ -453,13 +556,17 @@ int main(void)
             g_ob[15]=' '; g_ob[16]=0;
             oled_show_string(4, 0, g_ob);
 
-            /* page6: TG = nearest_90(yaw) (度, float, 左对齐)
-             *   yaw=50°→TG:90.0, 140°→TG:180.0, 10°→TG:0.0 */
+            /* page6: TG = 当前模式全白目标 (度, float, 左对齐)
+             *   直线模式: nearest_181 (±181 就近)
+             *   8字模式: nearest_235 (±235 就近) */
             {
                 static char tbuf[18];
                 uint8_t n = 0;
+                float tg = (s_run_mode == MODE_FIG8)
+                         ? nearest_235(mpu6050_get_yaw())
+                         : nearest_181(mpu6050_get_yaw());
                 tbuf[n++]='T'; tbuf[n++]='G'; tbuf[n++]=':';
-                n += fmt_float_deg(tbuf + n, nearest_90(mpu6050_get_yaw()));
+                n += fmt_float_deg(tbuf + n, tg);
                 while (n < 16) tbuf[n++] = ' ';
                 tbuf[16] = 0;
                 oled_show_string(6, 0, tbuf);
