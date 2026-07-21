@@ -65,9 +65,7 @@ static int16_t     s_debug_diff;     /* 遥测: 上次 PD 差速                
 static int32_t    s_yaw_hist[YAW_HIST_LEN];
 static uint8_t    s_yaw_hist_idx;       /* 环形缓冲写指针                    */
 
-/*===========================================================================
- * 工具: int32 限幅
- *===========================================================================*/
+
 static int32_t clamp_i32(int32_t v, int32_t lo, int32_t hi)
 {
     if (v > hi) return hi;
