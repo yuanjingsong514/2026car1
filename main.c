@@ -70,7 +70,13 @@
 #define RATE_LSB_PER_DPS        131.0f  /* ±250°/s 量程灵敏度 (LSB/(°/s))   */
 #define WHITE_DIFF_MAX          80      /* 差速限幅                          */
 #define WHITE_DEADBAND_DEG      2.0f    /* 死区 (度), 死区内不修正           */
-#define WHITE_STABLE_TICKS      20      /* 连续20帧(0.1s)在死区→稳定, reset yaw */
+/* ★ 稳定后动态校准 (改严格, 治"没转正就清零")
+ *   原 20帧(0.1s)+2°死区太宽松, 车还在转的过程中经过死区就误判稳定→reset yaw→停止修正→车身斜着出去。
+ *   改严格: 连续 STABLE_TICKS 帧(1秒) err<STABLE_ERR 且 角速度<STABLE_RATE 才算真正稳定。
+ *   STABLE_ERR=1° (比死区2°更严), STABLE_RATE=3°/s (车真的停转)。 */
+#define WHITE_STABLE_TICKS      200     /* 连续200帧(1s)真正稳定才 reset yaw */
+#define WHITE_STABLE_ERR_DEG    0.5f    /* 稳定判定 err 阈值 (比死区严, 0.5°) */
+#define WHITE_STABLE_RATE_DPS   3.0f    /* 稳定判定 角速度阈值 (车真停转, 3°/s) */
 
 /* Yaw PD 控制 (整数移位, 治 S 形振荡)
  *   p = (err      * YKP_NUM) >> YKP_SHIFT   →  Kp = 1/8 = 0.125
@@ -333,6 +339,13 @@ int main(void)
 
             if (bc > 0) {
                 /*--- 黑线: 循迹主导 (line_track_run 内部写电机) ---*/
+                /* ★ 从全白刚进黑线 (s_was_lost==1): 清零 yaw, 重新建立航向基准。
+                 *   车在全白时转过角度环, 进黑线那一刻把当前朝向设为新 0°,
+                 *   后续循迹/下一次全白都基于这个新基准。 */
+                if (s_was_lost == 1) {
+                    mpu6050_reset_yaw();
+                    s_stable_ticks = 0;
+                }
                 line_track_run();
                 cur_left  = g_telem_left;
                 cur_right = g_telem_right;
@@ -367,14 +380,17 @@ int main(void)
                 if (turn >  WHITE_DIFF_MAX) turn =  WHITE_DIFF_MAX;
                 if (turn < -WHITE_DIFF_MAX) turn = -WHITE_DIFF_MAX;
 
-                /* ★ 稳定后动态校准: err 在死区内连续 STABLE_TICKS 帧 → reset yaw */
-                if (err <= WHITE_DEADBAND_DEG && err >= -WHITE_DEADBAND_DEG) {
+                /* ★ 稳定后动态校准 (改严格: err<1° 且 角速度<3°/s 连续1秒才 reset)
+                 *   原 2°死区+0.1s 太宽, 车转动经过死区就误判稳定→reset→停止修正→车身斜着出去。
+                 *   现要求 err 很小 且 车真的停转(角速度小) 持续1秒才算稳定归位。 */
+                if (err <= WHITE_STABLE_ERR_DEG && err >= -WHITE_STABLE_ERR_DEG
+                    && rate_dps < WHITE_STABLE_RATE_DPS && rate_dps > -WHITE_STABLE_RATE_DPS) {
                     if (++s_stable_ticks >= WHITE_STABLE_TICKS) {
-                        mpu6050_reset_yaw();      /* 稳定归位, yaw 清零 */
+                        mpu6050_reset_yaw();      /* 真正稳定归位, yaw 清零 */
                         s_stable_ticks = 0;
                     }
                 } else {
-                    s_stable_ticks = 0;           /* 出死区, 重新计时 */
+                    s_stable_ticks = 0;           /* 出稳定区, 重新计时 */
                 }
 
                 /* 输出低通 (一阶 IIR, float) */
