@@ -286,3 +286,4 @@ void gap_get_debug(int32_t *yaw, int32_t *target,
     if (lost_cnt) *lost_cnt  = s_lost_cnt;
     if (gap_index)*gap_index = s_gap_index;
 }
+    

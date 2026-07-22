@@ -83,18 +83,44 @@
 #define WHITE_STABLE_RATE_DPS   3.0f    /* 稳定判定 角速度阈值 (车真停转, 3°/s) */
 
 /*===========================================================================
- * ★ 8字模式 (FIG8) — 全白停车原地转 ±235° (就近选) 再继续循迹
+ * ★ 8字模式 (FIG8) — 两半圆弧 + 两对角 gap, gap 走对角线交叉
  *
- *   8字过 gap 动作: 循迹中全白 → 停车 → 原地转(左右反向)到 ±235°
- *   就近选: 当前 yaw 离 +235 近转 +235, 离 -235 近转 -235。
- *   转到位 (|err|<PIVOT_DONE_DEG) → 继续循迹 (等黑线)。
+ *   赛道布局 (yaw=0 基准 = 发车时车头朝B = 朝右):
+ *       A(左上) ── gap ── B(右上)
+ *         ╲ 左弧AD   右弧BC ╱
+ *       D(左下) ── gap ── C(右下)
+ *     路径: A→C→B→D→A 循环 (沿弧循迹 + gap 走对角线)
+ *
+ *   ★★ yaw 符号 (实测确认 2026-07-21): 本机 yaw 为【逆时针为正, 顺时针为负】
+ *     (手动摆车头: 顺时针转 Y 从0变负, 逆时针转 Y 变正)。
+ *     朝D(下偏左)= -44°, 沿右弧C→B逆时针绕半圈 = +182°。
+ *
+ *   ★ gap 目标 = 两个对角线的【绝对方向角】(基于 yaw=0 朝右, 逆时针+):
+ *     gap 偶数次 (A→C): 朝右下, 顺时针转 ≈ -39°
+ *     gap 奇数次 (B→D): 朝左下, 实测标定 ≈ +210° (到B时yaw≈+182, 再转到+210)
+ *
+ *   ★ yaw 连续累加 (转2圈到720) 用 wrap180(target-yaw) 取最短转向,
+ *     target 是固定绝对角不受 yaw 累加影响 → 永远正确。
+ *
+ *   gap 动作: 循迹中全白 → 原地转到本轮绝对目标角 → 沿该方向直行 → 见黑线
  *===========================================================================*/
-#define FIG8_TARGET_DEG         235.0f  /* 8字目标角 (±235, 就近选) */
+#define FIG8_GAP_TARGET_A_DEG   (-40.0f) /* 挡1: 朝右下 (顺时针-) */
+#define FIG8_GAP_TARGET_B_DEG   ( 40.0f) /* 挡2: 朝右下另一侧 (逆时针+) */
+#define FIG8_GAP_TARGET_C_DEG   ( 254.0f)/* 挡3: 朝左下 (逆时针+ 大角度) */
+#define FIG8_GAP_TARGET_D_DEG   (-254.0f)/*挡4: 朝左下另一侧 (顺时针- 大角度) */
+#define FIG8_GAP_DRIVE_SPEED    240     /* gap 转到位后沿目标方向直行速度       */
 #define FIG8_PIVOT_SPEED        130     /* 原地转基础速度 (左右反向±PD) */
 #define FIG8_PIVOT_KP           3.0f    /* 原地转 P 增益 (度→PWM) */
 #define FIG8_PIVOT_KD           0.4f    /* 原地转 D 增益 (°/s→PWM) */
 #define FIG8_PIVOT_DIFF_MAX     100     /* 原地转差速限幅 */
-#define FIG8_PIVOT_DONE_DEG     2.0f    /* 原地转到位阈值 (|err|<2°算完成) */
+#define FIG8_PIVOT_DONE_DEG     2.0f    /* 原地转角度到位阈值 (|err|<2°) */
+#define FIG8_PIVOT_DONE_RATE    10.0f   /* 原地转角速度到位阈值 (|rate|<10°/s, 车真停转才算摆正) */
+/* ★ 原地转每轮最低驱动 (治电机死区导致"不动"):
+ *   PIVOT 态 left=+SPEED+out / right=-SPEED+out, 当 err 大 (turn 打满限幅) 时
+ *   其中一轮会被压到接近 0 → 落入 MOTOR_DEADBAND(50) → 滑行停车 → 车原地不转。
+ *   设最小驱动量, 保证正反转的两轮都越过死区, 真正原地自转。
+ *   PIVOT_MIN = MOTOR_DEADBAND + 余量, 取 80 (>50 越过死区, 且不致过快)。 */
+#define FIG8_PIVOT_MIN          80      /* 原地转每轮最低有效驱动 (>MOTOR_DEADBAND) */
 
 /* Yaw PD 控制 (整数移位, 治 S 形振荡)
  *   p = (err      * YKP_NUM) >> YKP_SHIFT   →  Kp = 1/8 = 0.125
@@ -182,13 +208,21 @@ static uint16_t s_stable_ticks = 0;     /* err 连续在死区内的帧数 (稳�
 typedef enum { MODE_LINE = 0, MODE_FIG8 = 1 } run_mode_t;
 static run_mode_t s_run_mode = MODE_LINE;   /* 当前运行模式 (MENU 选中) */
 
-/* ★ 8字模式子状态 (全白→原地转±235→继续) */
-typedef enum { F8_DRIVE = 0, F8_PIVOT = 1 } fig8_state_t;
+/* ★ 8字模式子状态:
+ *   F8_DRIVE  : 循迹中 (有黑线)
+ *   F8_PIVOT  : gap 原地单轮转向到本轮绝对目标角 (-39 或 +215)
+ *   F8_GAPRUN : gap 转到位后, 沿目标方向直行 (前进) 到见黑线 */
+typedef enum { F8_DRIVE = 0, F8_PIVOT = 1, F8_GAPRUN = 2 } fig8_state_t;
 static fig8_state_t s_fig8_state = F8_DRIVE;  /* 8字当前子状态 */
-static float   s_fig8_target  = 0.0f;         /* 8字原地转目标 (±235 就近选) */
-static uint8_t s_fig8_pivot_active = 0;       /* 当前是否在原地转 (0=否) */
+static float   s_fig8_target = 0.0f;          /* 本 gap 绝对目标角 (-39 或 +215) */
+static uint8_t s_fig8_gap_cnt = 0;            /* gap 次数 (偶=A→C=-39, 奇=B→D=+215) */
+static uint8_t s_fig8_pivot_active = 0;       /* 当前是否在 gap 期 (PIVOT/GAPRUN, 0=循迹) */
 
 /* (全白边走边转版: 无状态机, 每帧直接 nearest_90(yaw) 当目标, 不需 stage/frames/target) */
+
+/* ★ 短/长按去重 (修长按开头偷切模式 bug): 本次按下是否已被当作长按处理。
+ *   1=本次按下已触发长按启动, 松手前不再触发短按切模式。 */
+static uint8_t s_btn_handled = 0;
 
 static int32_t clamp_i32(int32_t v, int32_t lo, int32_t hi)
 {
@@ -230,18 +264,8 @@ static float wrap180(float deg)
     return deg;
 }
 
-/* nearest_235 — 就近选 ±235° (固定两个值, 不做模360归一化)
- *   当前 yaw 离 +235 近返回 +235, 离 -235 近返回 -235。
- *   例: yaw=100 → 离+235(差135) 离-235(差335) → 返回+235
- *       yaw=-100 → 离-235(差135) 离+235(差335) → 返回-235
- *       yaw=300 → 离+235(差65) → 返回+235
- *   ★ 用绝对差判断, 不归一化角度 (用户要固定±235两个值)。 */
-static float nearest_235(float yaw_deg)
-{
-    float d_pos = (yaw_deg >= FIG8_TARGET_DEG) ? (yaw_deg - FIG8_TARGET_DEG) : (FIG8_TARGET_DEG - yaw_deg);
-    float d_neg = (yaw_deg >= -FIG8_TARGET_DEG) ? (yaw_deg + FIG8_TARGET_DEG) : (-FIG8_TARGET_DEG - yaw_deg);
-    return (d_pos <= d_neg) ? FIG8_TARGET_DEG : -FIG8_TARGET_DEG;
-}
+/* (原 nearest_235 方案已废弃: 现 8字用绝对对角线目标角 -39°/+210° 交替,
+ *   配合 wrap180 处理 yaw 累加。nearest_235 函数已删除。) */
 
 /* nearest_line_target — 直线模式全白目标: 就近三选 {0, +182, -182}
  *   yaw 离 0 最近→返回0, 离+182最近→返回+182, 离-182最近→返回-182。
@@ -256,6 +280,35 @@ static float nearest_181(float yaw_deg)
     if (d_pos <= d_neg && d_pos <= d_zero) return LINE_TARGET_DEG;
     if (d_neg <= d_pos && d_neg <= d_zero) return -LINE_TARGET_DEG;
     return 0.0f;
+}
+
+/* nearest_fig8_gear — ★ 像 nearest_181 一样, 从四挡里
+ *   选离当前 yaw 最近的挡位当 gap 目标角。不靠计数器硬切挡。
+ *
+ *   四挡: {A=-40, B=+40, C=+254, D=-254} (覆盖四条对角线方向)。
+ *
+ *   距离用 wrap180(gear - yaw) 的绝对值 (不是原始 |gear-yaw|):
+ *     治 yaw 累加到 ±360 以上时乱选方向。例 yaw=+575 (=215+360 二圈):
+ *       wrap180(219-575)=wrap180(-356)=+4  → 选中 219, err=4 (就近)。
+ *
+ *   ★ 为什么能跟对 8字顺序: 车沿弧循迹到 gap 出口时, 朝向已接近该 gap 的对角线方向,
+ *     此刻"就近选挡"自然选中正确的那个, 不需要计数器记忆顺序。 */
+static float nearest_fig8_gear(float yaw_deg)
+{
+    float eA = wrap180(FIG8_GAP_TARGET_A_DEG - yaw_deg);
+    float eB = wrap180(FIG8_GAP_TARGET_B_DEG - yaw_deg);
+    float eC = wrap180(FIG8_GAP_TARGET_C_DEG - yaw_deg);
+    float eD = wrap180(FIG8_GAP_TARGET_D_DEG - yaw_deg);
+    float aA = (eA < 0.0f) ? -eA : eA;
+    float aB = (eB < 0.0f) ? -eB : eB;
+    float aC = (eC < 0.0f) ? -eC : eC;
+    float aD = (eD < 0.0f) ? -eD : eD;
+    /* 四选最小, 依次取最近者 (平局取靠前的挡) */
+    float best = FIG8_GAP_TARGET_A_DEG; float best_d = aA;
+    if (aB < best_d) { best = FIG8_GAP_TARGET_B_DEG; best_d = aB; }
+    if (aC < best_d) { best = FIG8_GAP_TARGET_C_DEG; best_d = aC; }
+    if (aD < best_d) { best = FIG8_GAP_TARGET_D_DEG; best_d = aD; }
+    return best;
 }
 
 /* fmt_float_deg — 浮点度 → buf (左对齐, 1位小数), 返回字节数
@@ -365,37 +418,48 @@ int main(void)
         mpu6050_yaw_update();
 
         bool down = button_is_down();
-        bool pressed = button_check_press();   /* 短按单次触发 (MENU 切模式用) */
+        /* ★ 短/长按改用 hold_ticks 判定 (松手且未到阈值=短按切模式, 按住≥阈值=长按启动);
+         *   仍调 check_press 推进 button 消抖状态机。修原 pressed 方案长按偷切模式 bug。 */
+        button_check_press();
 
         if (phase == 0) {
             /*=== MENU: 车不动 ===*/
             motor_set_both(0, 0);
 
-            /* 短按切换模式: 直线 ↔ 8字 */
-            if (pressed) {
-                s_run_mode = (s_run_mode == MODE_LINE) ? MODE_FIG8 : MODE_LINE;
-                hold_ticks = 0;   /* 切模式时清长按计时 */
-            }
+            /* ★ 短/长按统一用 hold_ticks 判定 (互斥):
+             *   按住期间累计 hold_ticks:
+             *     - 达到 BTN_HOLD_START_TICKS → 长按启动, 标记 handled 防松手再触发短按
+             *     - 未达阈值就松手           → 短按, 切一次模式
+             *   松手 (down==0) 复位 hold_ticks 和 handled, 等下次按下。
+             *   ★ 修复原 pressed 方案 bug: 长按开头 50ms 会先触发一次 pressed 偷切模式。 */
             if (down) {
                 if (++hold_ticks >= BTN_HOLD_START_TICKS) {
-                    /* 进 RUN: 锁定当前航向 (yaw 清零作目标)
-                     *   同时清 PD 状态, 防上次残留/首帧 D 冲击 */
+                    /* 长按达标: 进 RUN (锁定当前航向 yaw=0)
+                     *   清 PD 状态防上次残留/首帧 D 冲击 */
                     mpu6050_reset_yaw();
                     s_last_err    = 0;
                     s_diff_smooth_f = 0.0f;
-                    s_was_lost    = 1;     /* 假设起步可能全白, 让首次全白分支正常进 */
+                    s_was_lost    = 0;     /* ★ 起步视为"非全白", 让首帧全白也能进 gap
+                                             *   (发车即去C: 不要求先沿黑线循迹才触发) */
                     s_fig8_state  = F8_DRIVE;   /* 8字从循迹起步 */
                     s_fig8_pivot_active = 0;
+                    s_fig8_gap_cnt = 0;         /* 发车从 gap0 (A→C, 目标-39°) 开始 */
                     cur_yaw   = 0.0f;
                     cur_diff  = 0;
                     cur_left  = 0;
                     cur_right = 0;
                     phase      = 1;
                     hold_ticks = 0;
+                    s_btn_handled = 1;     /* 标记本次长按已处理, 防松手再触发短按 */
                     disp_tick  = 0;
                 }
             } else {
+                if (hold_ticks > 0 && hold_ticks < BTN_HOLD_START_TICKS && !s_btn_handled) {
+                    /* 松手且未达启动阈值 → 短按切模式 (本次按下只切一次) */
+                    s_run_mode = (s_run_mode == MODE_LINE) ? MODE_FIG8 : MODE_LINE;
+                }
                 hold_ticks = 0;
+                s_btn_handled = 0;
             }
         } else {
             /*=== RUN: 黑线循迹 / 全白陀螺航向保持 分发 ===*/
@@ -410,7 +474,13 @@ int main(void)
                         mpu6050_reset_yaw();
                         s_stable_ticks = 0;
                     } else {
-                        /* 8字模式: 退出原地转, 回到循迹 (不清零 yaw, 保留 235° 累积) */
+                        /* 8字模式: 真从 gap 回到黑线 (pivot_active=1 表示刚走过 gap)。
+                         *   ★ 每次从全白进黑线都把 yaw 归零 (以当前朝向为新的 0°基准):
+                         *     下一段循迹 + 下一个 gap 选挡, 都基于这个"每段重置"的 yaw。
+                         *     这样 nearest_fig8_gear 的四挡 {-40,40,254,-254} 都是相对
+                         *     "进黑线瞬间朝向"的增量角度, 不受历史 yaw 累加影响 → 方向稳。
+                         *   ★ pivot_active 守卫: 避免发车首帧 s_was_lost=1 误触发归零。 */
+                        mpu6050_reset_yaw();
                         s_fig8_state = F8_DRIVE;
                         s_fig8_pivot_active = 0;
                     }
@@ -426,10 +496,15 @@ int main(void)
             } else {
                 /*--- 全白: 按模式分发 ---*/
                 if (s_run_mode == MODE_FIG8) {
-                    /*=== 8字模式: 全白停车 → 原地转 ±235° → 继续 ===*/
+                    /*=== 8字模式: 全白进 gap → 单轮转到目标挡位 → 沿目标方向直行 → 见黑线 ===*/
                     if (s_was_lost == 0) {
-                        /* 刚进全白: 停车, 锁定就近 ±235° 目标, 进原地转 */
-                        s_fig8_target = nearest_235(mpu6050_get_yaw());
+                        /* 刚进全白: ★ 像 nearest_181 一样动态选挡 —— 根据当前 yaw
+                         *   在四挡 {-40, +40, +254, -254} 里用 wrap180 距离选最近者当目标角。
+                         *   不靠 gap_cnt 计数器记忆顺序: 车出 gap 时朝向已接近正确挡,
+                         *   "就近选"自然选中对的那个。
+                         *   ★ wrap180 距离治 yaw 累加选错方向 (原 gap_cnt%2 的隐含风险)。 */
+                        cur_yaw = mpu6050_get_yaw();
+                        s_fig8_target = nearest_fig8_gear(cur_yaw);
                         s_fig8_state  = F8_PIVOT;
                         s_fig8_pivot_active = 1;
                         s_diff_smooth_f = 0.0f;
@@ -437,7 +512,7 @@ int main(void)
                     }
 
                     if (s_fig8_state == F8_PIVOT) {
-                        /* 原地转到 s_fig8_target (左右反向 PD) */
+                        /* 单轮转到 s_fig8_target (一个轮转, 另一个停) */
                         cur_yaw = mpu6050_get_yaw();
                         float err = wrap180(s_fig8_target - cur_yaw);
                         float rate_dps = (float)mpu6050_get_rate() / RATE_LSB_PER_DPS;
@@ -447,18 +522,49 @@ int main(void)
                         s_diff_smooth_f += SMOOTH_ALPHA * (turn - s_diff_smooth_f);
                         float out = s_diff_smooth_f;
 
-                        /* 到位判定: |err|<阈值 → 停车, 等黑线继续循迹 */
-                        if (err <= FIG8_PIVOT_DONE_DEG && err >= -FIG8_PIVOT_DONE_DEG) {
-                            motor_set_both(0, 0);
-                            cur_left = 0; cur_right = 0; cur_diff = 0;
-                            /* 不清 yaw, 不退出 PIVOT — 保持停车直到黑线出现 */
+                        /* 到位判定: |err|<DONE_DEG 且 |rate|<DONE_RATE (角度到位且车真停转) */
+                        if (err <= FIG8_PIVOT_DONE_DEG && err >= -FIG8_PIVOT_DONE_DEG
+                            && rate_dps < FIG8_PIVOT_DONE_RATE && rate_dps > -FIG8_PIVOT_DONE_RATE) {
+                            motor_set_both(0, 0);   /* 短暂停一下准备起步 */
+                            s_diff_smooth_f = 0.0f;
+                            s_fig8_state = F8_GAPRUN;   /* 真摆正, 去沿目标直行 */
                         } else {
-                            /* 原地转: 左右反向 left=+out right=-out (车不动原地转) */
-                            cur_left  = (int16_t)( FIG8_PIVOT_SPEED + out);
-                            cur_right = (int16_t)(-FIG8_PIVOT_SPEED + out);
+                            /* ★ 单轮转向 (一个轮子转, 另一个停) — 治两轮对拉把较小轮压进死区卡死。
+                             *   out<0 (顺时针, yaw减, 朝target=-39): 左轮转(前进), 右轮停
+                             *   out>0 (逆时针, yaw增, 朝target=+215): 右轮转(前进), 左轮停
+                             *   D 随 |out| 缩放, 保底 PIVOT_MIN(80) 越过死区。 */
+                            float a = out; if (a < 0.0f) a = -a;       /* |out|, 范围 [0, DIFF_MAX=100] */
+                            float D = (float)FIG8_PIVOT_MIN
+                                    + a * ((float)FIG8_PIVOT_SPEED - (float)FIG8_PIVOT_MIN)
+                                      / (float)FIG8_PIVOT_DIFF_MAX;
+                            if (D > (float)FIG8_PIVOT_SPEED) D = (float)FIG8_PIVOT_SPEED;
+                            int16_t spd = (int16_t)D;
+                            if (out < 0.0f) {
+                                cur_left  =  spd;   /* 左转右停 → 顺时针 (yaw减, 朝-39) */
+                                cur_right = 0;
+                            } else {
+                                cur_left  = 0;
+                                cur_right =  spd;   /* 右转左停 → 逆时针 (yaw增, 朝+215) */
+                            }
                             cur_diff  = (int16_t)out;
                             motor_set_both(cur_left, cur_right);
                         }
+                    } else if (s_fig8_state == F8_GAPRUN) {
+                        /* 转到位后: 沿目标角直行 (前进) 到见黑线, 航向 PD 保持目标角。
+                         *   ★ 加输出低通 (同 PIVOT/直线模式), 防每帧 turn 跳变引发抖动,
+                         *     让纠偏平滑 → 走得直 (治"身体没摆正/走歪")。 */
+                        cur_yaw = mpu6050_get_yaw();
+                        float err = wrap180(s_fig8_target - cur_yaw);
+                        float rate_dps = (float)mpu6050_get_rate() / RATE_LSB_PER_DPS;
+                        float turn = FIG8_PIVOT_KP * err - FIG8_PIVOT_KD * rate_dps;
+                        if (turn >  FIG8_PIVOT_DIFF_MAX) turn =  FIG8_PIVOT_DIFF_MAX;
+                        if (turn < -FIG8_PIVOT_DIFF_MAX) turn = -FIG8_PIVOT_DIFF_MAX;
+                        s_diff_smooth_f += SMOOTH_ALPHA * (turn - s_diff_smooth_f);
+                        float out = s_diff_smooth_f;
+                        cur_left  = (int16_t)(FIG8_GAP_DRIVE_SPEED - out);
+                        cur_right = (int16_t)(FIG8_GAP_DRIVE_SPEED + out);
+                        cur_diff  = (int16_t)out;
+                        motor_set_both(cur_left, cur_right);
                     } else {
                         /* F8_DRIVE 但当前全白 (不该发生, 兜底停车) */
                         motor_set_both(0, 0);
@@ -507,12 +613,14 @@ int main(void)
                     motor_set_both(0, 0);
                     phase      = 0;
                     hold_ticks = 0;
+                    s_btn_handled = 1;     /* 防松手过程又触发 MENU 短按切模式 */
                     oled_show_string(0, 0, " MENU HOLD=GO    ");
                     oled_show_string(4, 0, " HOLD 1s TO RUN  ");
                     oled_show_string(6, 0, " STOPPED         ");
                 }
             } else {
                 hold_ticks = 0;
+                s_btn_handled = 0;
             }
         }
 
@@ -529,7 +637,15 @@ int main(void)
                     oled_show_string(0, 0, " MENU LINE HOLD= ");
                 }
             } else if (s_run_mode == MODE_FIG8 && s_fig8_pivot_active) {
-                oled_show_string(0, 0, " F8   PIVOT 235  ");  /* 8字原地转 */
+                /* 8字 gap 期: 显示 PIVOT + gap 计数 (调试用, 看每次进gap的cnt) */
+                static char pbuf[17];
+                pbuf[0]='F';pbuf[1]='8';pbuf[2]=' ';pbuf[3]='P';pbuf[4]='V';pbuf[5]='T';
+                pbuf[6]=' ';pbuf[7]='G';pbuf[8]=':';
+                pbuf[9] = (char)('0' + (s_fig8_gap_cnt / 10) % 10);
+                pbuf[10]= (char)('0' + (s_fig8_gap_cnt % 10));
+                uint8_t i; for (i=11;i<16;i++) pbuf[i]=' ';
+                pbuf[16]=0;
+                oled_show_string(0, 0, pbuf);
             } else if (!s_was_lost) {
                 oled_show_string(0, 0, " RUN  TRK(line)  ");
             } else {
@@ -556,15 +672,19 @@ int main(void)
             g_ob[15]=' '; g_ob[16]=0;
             oled_show_string(4, 0, g_ob);
 
-            /* page6: TG = 当前模式全白目标 (度, float, 左对齐)
+            /* page6: TG = 当前模式 gap 目标角 (度, float, 左对齐)
              *   直线模式: nearest_181 (±181 就近)
-             *   8字模式: nearest_235 (±235 就近) */
+             *   8字模式: 预览"若现在进 gap"的目标角 (四挡动态就近) */
             {
                 static char tbuf[18];
                 uint8_t n = 0;
-                float tg = (s_run_mode == MODE_FIG8)
-                         ? nearest_235(mpu6050_get_yaw())
-                         : nearest_181(mpu6050_get_yaw());
+                float tg;
+                if (s_run_mode == MODE_FIG8) {
+                    /* 预览"若现在进 gap"的目标角: 动态就近选 (跟实际选挡一致) */
+                    tg = nearest_fig8_gear(mpu6050_get_yaw());
+                } else {
+                    tg = nearest_181(mpu6050_get_yaw());
+                }
                 tbuf[n++]='T'; tbuf[n++]='G'; tbuf[n++]=':';
                 n += fmt_float_deg(tbuf + n, tg);
                 while (n < 16) tbuf[n++] = ' ';
