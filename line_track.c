@@ -32,6 +32,7 @@ extern volatile int16_t g_telem_right;
  * 状态
  *===========================================================================*/
 static int16_t  s_last_position;       /* 上次位置 (D 项微分 + 全白兜底)   */
+static int16_t  s_pos_filt;           /* 位置低通滤波值 (治传感器跳变→D项尖峰→抖) */
 static int16_t  s_base_speed;          /* 基础速度 (恒定 200)              */
 
 /*===========================================================================
@@ -46,6 +47,7 @@ static uint8_t  s_debug_lost;          /* 丢线标志 (0=正常, 1=丢线中)  
 void line_track_init(void)
 {
     s_last_position = 0;
+    s_pos_filt      = 0;
     s_base_speed    = LINE_BASE_SPEED;
 
     s_debug_p_term = 0;
@@ -79,6 +81,7 @@ void line_track_stop(void)
 void line_track_reset(void)
 {
     s_last_position = 0;
+    s_pos_filt      = 0;
     s_debug_p_term  = 0;
     s_debug_d_term  = 0;
     s_debug_diff    = 0;
@@ -118,6 +121,14 @@ void line_track_run(void)
         s_debug_lost = 0;
     }
 
+    /*--- ★ 位置低通滤波 (治左右小幅快抖) ---
+     *   12路传感器位置是离散跳变的 (黑线从一个探头移到相邻, pos跳变),
+     *   导致 D 项 delta 产生大尖峰 → 电机猛拉 → 高频抖。
+     *   一阶 IIR 平滑位置: pos_filt += (pos - pos_filt) * 3 / 8
+     *   alpha=3/8=0.375 (约2~3帧收敛, 既平滑跳变又不滞后太多)。 */
+    s_pos_filt += (int16_t)(((position - s_pos_filt) * 3) >> 3);
+    position = s_pos_filt;
+
     /*--- 位置变化量 (D 项用) ---*/
     delta = position - s_last_position;
     s_last_position = position;
@@ -132,12 +143,22 @@ void line_track_run(void)
     diff_d = (int16_t)((delta    * KD_NUM) >> KD_SHIFT);
     diff   = diff_p + diff_d;
 
-    /*--- 左右 PWM (恒定基础速度 + PD 差速) ---*/
-    left_pwm  = s_base_speed + diff;
-    right_pwm = s_base_speed - diff;
+    /*--- 左右 PWM (★ 减速调整: 外轮保持基础速度, 只内轮减速) ---
+     *   原: left=base+diff, right=base-diff (外轮加速到300, 内轮减速到80)
+     *   现: 外侧轮保持 base 不加速, 只让内侧轮减速。
+     *   diff>0 (车偏左, 需右转回正) → 右轮内侧减速, 左轮外侧保持 base
+     *   diff<0 (车偏右, 需左转回正) → 左轮内侧减速, 右轮外侧保持 base
+     *   ★ 好处: 转弯整体降速, 更稳不冲出弯道 (不再外轮冲到300)。 */
+    if (diff > 0) {
+        left_pwm  = s_base_speed;             /* 外侧保持基础速度 */
+        right_pwm = s_base_speed - diff;      /* 内侧减速 */
+    } else {
+        right_pwm = s_base_speed;             /* 外侧保持基础速度 */
+        left_pwm  = s_base_speed + diff;      /* diff<0, +diff=减速 */
+    }
 
     /*--- PWM 限幅 [LINE_MIN_SPEED, LINE_MAX_SPEED] ---
-     *   外轮最大 300 (防打滑), 内轮最小 80 (防完全停转) */
+     *   外轮=base=200 (不超300), 内轮最小 80 (防完全停转) */
     left_pwm  = clamp_pwm(left_pwm,  LINE_MIN_SPEED, LINE_MAX_SPEED);
     right_pwm = clamp_pwm(right_pwm, LINE_MIN_SPEED, LINE_MAX_SPEED);
 
