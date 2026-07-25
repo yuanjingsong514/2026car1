@@ -120,11 +120,12 @@ int main(void)
     int16_t  yaw = 0;
     int16_t  gyr_filt = 0;                 /* 卡尔曼滤波后的角速度 (LSB) */
 
-    /* 一维卡尔曼滤波陀螺 Z 轴角速度 (每 5ms 节拍)
-     *   q=过程噪声(越大越跟手), r=测量噪声(越大越平滑)
-     *   起点 q=0.5/r=2.0, 看 OLED 第4行抖动 vs 第2行原始 对比调节 */
+    /* 自适应卡尔曼滤波陀螺 Z 轴角速度 (每 5ms 节拍)
+     *   q=过程噪声; r_min=转动时(弱滤波跟手); r_max=静止时(强滤波压噪)
+     *   r 随新息 |z-x| 自动在 [r_min,r_max] 间调节: 静止强滤、转动弱滤, 一套参数兼顾。
+     *   静止还抖→调大 r_max; 转动滞后→调小 r_min */
     kf1_t kf_gyro;
-    kalman1_init(&kf_gyro, 0.5f, 2.0f);
+    kalman1_init_adaptive(&kf_gyro, 0.5f, 0.5f, 20.0f);
 
     while (1) {
         /*=== 循迹控制 ===*/
@@ -134,7 +135,7 @@ int main(void)
         yaw = icm45686_get_yaw();
 
         /*=== 陀螺角速度卡尔曼滤波 (每 5ms) ===*/
-        gyr_filt = (int16_t)kalman1_update(&kf_gyro, (float)icm45686_read_gyro_z());
+        gyr_filt = (int16_t)kalman1_update_adaptive(&kf_gyro, (float)icm45686_read_gyro_z());
 
         /*=== 每 200ms: OLED + UART 遥测 ===*/
         tick++;
