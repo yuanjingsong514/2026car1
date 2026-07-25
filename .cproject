@@ -36,13 +36,10 @@
                                 <option id="com.ti.ccstudio.buildDefinitions.TMS470_TICLANG_5.1.compilerID.INCLUDE_PATH.1838729983" superClass="com.ti.ccstudio.buildDefinitions.TMS470_TICLANG_5.1.compilerID.INCLUDE_PATH" valueType="includePath">
                                     <listOptionValue value="${COM_TI_MSPM0_SDK_INCLUDE_PATH}"/>
                                     <listOptionValue value="${SYSCONFIG_TOOL_INCLUDE_PATH}"/>
-                                    <listOptionValue value="${PROJECT_ROOT}/motor"/>
-                                    <listOptionValue value="${PROJECT_ROOT}line_track"/>
-                                    <listOptionValue value="${PROJECT_ROOT}/system"/>
-                                    <listOptionValue value="${PROJECT_ROOT}/pid"/>
-                                    <listOptionValue value="${PROJECT_ROOT}/sensor"/>
-                                    <listOptionValue value="${PROJECT_ROOT}/uart_pid"/>
-                                    <listOptionValue value="${PROJECT_ROOT}/oled"/>
+                                    <listOptionValue value="${PROJECT_ROOT}/bsp"/>
+                                    <listOptionValue value="${PROJECT_ROOT}/drivers"/>
+                                    <listOptionValue value="${PROJECT_ROOT}/middleware"/>
+                                    <listOptionValue value="${PROJECT_ROOT}/app"/>
                                     <listOptionValue value="${PROJECT_ROOT}"/>
                                     <listOptionValue value="${PROJECT_ROOT}/${ConfigName}"/>
                                     <listOptionValue value="${COM_TI_MSPM0_SDK_INSTALL_DIR}/source/third_party/CMSIS/Core/Include"/>
@@ -105,9 +102,10 @@
                                 <option id="com.ti.ccstudio.buildDefinitions.TMS470_TICLANG_5.1.compilerID.INCLUDE_PATH.2014095587" superClass="com.ti.ccstudio.buildDefinitions.TMS470_TICLANG_5.1.compilerID.INCLUDE_PATH" valueType="includePath">
                                     <listOptionValue value="${COM_TI_MSPM0_SDK_INCLUDE_PATH}"/>
                                     <listOptionValue value="${SYSCONFIG_TOOL_INCLUDE_PATH}"/>
-                                    <listOptionValue value="${PROJECT_ROOT}/line_tracke"/>
-                                    <listOptionValue value="${PROJECT_ROOT}/pid"/>
-                                    <listOptionValue value="${PROJECT_ROOT}/motor"/>
+                                    <listOptionValue value="${PROJECT_ROOT}/bsp"/>
+                                    <listOptionValue value="${PROJECT_ROOT}/drivers"/>
+                                    <listOptionValue value="${PROJECT_ROOT}/middleware"/>
+                                    <listOptionValue value="${PROJECT_ROOT}/app"/>
                                     <listOptionValue value="${PROJECT_ROOT}"/>
                                     <listOptionValue value="${PROJECT_ROOT}/${ConfigName}"/>
                                     <listOptionValue value="${COM_TI_MSPM0_SDK_INSTALL_DIR}/source/third_party/CMSIS/Core/Include"/>
