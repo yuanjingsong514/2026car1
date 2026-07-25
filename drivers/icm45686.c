@@ -79,15 +79,11 @@ static uint8_t icm_read_reg(uint8_t reg)
     return val;
 }
 
-/* 连续读 Z 轴高低字节 (一次 burst, 比两次单字节读更省时序裕量) */
+/* 读 Z 轴角速度 (两次单字节读, 避免 burst 读的地址自增/字节序问题) */
 static int16_t icm_read_gyro_z_raw(void)
 {
-    uint8_t hi, lo;
-    cs_l();
-    spi_xfer(ICM_REG_GYRO_DATA_Z1_UI | 0x80);
-    hi = spi_xfer(0x00);
-    lo = spi_xfer(0x00);
-    cs_h();
+    uint8_t hi = icm_read_reg(ICM_REG_GYRO_DATA_Z1_UI);   /* Z 轴高字节 0x0A */
+    uint8_t lo = icm_read_reg(ICM_REG_GYRO_DATA_Z0_UI);   /* Z 轴低字节 0x0B */
     return (int16_t)(((uint16_t)hi << 8) | lo);
 }
 
