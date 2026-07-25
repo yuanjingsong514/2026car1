@@ -34,7 +34,7 @@
  *
  *   SysConfig 生成的宏名: PORT 用 <实例>_PORT (如 ICM_CS_PORT),
  *   PIN/IOMUX 用 <实例>_<引脚名>_PIN/_IOMUX (如 ICM_CS_PIN_CS_PIN)。
- *   下面仅把驱动内部惯用的 *_PIN/*_PINCM 别名接到生成的宏上。
+ *   下面仅把驱动内部惯用的 _PIN / _PINCM 别名接到生成的宏上。
  *=======================================================================*/
 #define ICM_CS_PIN              ICM_CS_PIN_CS_PIN
 #define ICM_CS_PINCM            ICM_CS_PIN_CS_IOMUX
@@ -96,6 +96,11 @@ int16_t icm45686_read_gyro_z(void);
  * 读 Z 轴原始角速度 (未去零偏, LSB) — 供 OLED 观察原始读数/零偏
  */
 int16_t icm45686_read_gyro_z_raw(void);
+
+/**
+ * 取上次 WHO_AM_I 读数 (诊断用, 0xE9=正常, 其他=异常值)
+ */
+uint8_t icm45686_get_last_whoami(void);
 
 /**
  * Yaw 积分 (单位: 0.1°), 由主循环周期调用累加。

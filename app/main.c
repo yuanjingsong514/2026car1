@@ -20,6 +20,7 @@
 #include "uart_pid.h"
 #include "oled.h"
 #include "icm45686.h"
+#include "kalman.h"
 #include "line_track.h"
 
 /*===========================================================================
@@ -67,7 +68,16 @@ int main(void)
     line_track_init();
 
     /* OLED 仪表盘静态布局 + ICM 自检状态 */
-    oled_show_string(0, 0, icm_ok ? "ICM45686 OK      " : "ICM45686 FAIL    ");
+    if (icm_ok) {
+        oled_show_string(0, 0, "ICM45686 OK      ");
+    } else {
+        /* 失败时把读到的 WHO_AM_I 值显示出来, 便于诊断 (00=MISO全低, FF=MISO全高) */
+        uint8_t who = icm45686_get_last_whoami();
+        char line0[17] = "ICM FAIL WHO:    ";
+        line0[13] = "0123456789ABCDEF"[(who >> 4) & 0x0F];
+        line0[14] = "0123456789ABCDEF"[who & 0x0F];
+        oled_show_string(0, 0, line0);
+    }
     oled_show_string(2, 0, "RAW :             ");
     oled_show_string(4, 0, "GYR :             ");
     oled_show_string(6, 0, "YAW :             ");
@@ -102,6 +112,13 @@ int main(void)
      *═══════════════════════════════════════════════════════════════*/
     uint16_t tick = 0;
     int16_t  yaw = 0;
+    int16_t  gyr_filt = 0;                 /* 卡尔曼滤波后的角速度 (LSB) */
+
+    /* 一维卡尔曼滤波陀螺 Z 轴角速度 (每 5ms 节拍)
+     *   q=过程噪声(越大越跟手), r=测量噪声(越大越平滑)
+     *   起点 q=0.5/r=2.0, 看 OLED 第4行抖动 vs 第2行原始 对比调节 */
+    kf1_t kf_gyro;
+    kalman1_init(&kf_gyro, 0.5f, 2.0f);
 
     while (1) {
         /*=== 循迹控制 ===*/
@@ -109,6 +126,9 @@ int main(void)
 
         /*=== ICM Yaw 累加 (每 5ms, 与驱动内部 dt 假设一致) ===*/
         yaw = icm45686_get_yaw();
+
+        /*=== 陀螺角速度卡尔曼滤波 (每 5ms) ===*/
+        gyr_filt = (int16_t)kalman1_update(&kf_gyro, (float)icm45686_read_gyro_z());
 
         /*=== 每 200ms: OLED + UART 遥测 ===*/
         tick++;
@@ -122,9 +142,9 @@ int main(void)
             g_ob[10] = ' '; g_ob[11] = 0;
             oled_show_string(2, 0, g_ob);
 
-            /* 第4行 GYR (去零偏) */
+            /* 第4行 GYR (卡尔曼滤波后) */
             g_ob[0]='G'; g_ob[1]='Y'; g_ob[2]='R'; g_ob[3]=':'; g_ob[4]=' ';
-            fmt_i16(g_ob + 5, icm45686_read_gyro_z());
+            fmt_i16(g_ob + 5, gyr_filt);
             g_ob[10] = ' '; g_ob[11] = 0;
             oled_show_string(4, 0, g_ob);
 

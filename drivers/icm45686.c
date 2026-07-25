@@ -110,10 +110,16 @@ static void icm_gpio_init(void)
  *=======================================================================*/
 static int16_t s_gyro_z_bias = 0;   /* Z 轴零偏 (LSB), 静止校准得到 */
 static int32_t s_yaw_x10 = 0;       /* Yaw 积分 (单位 0.1°) */
+static uint8_t s_last_whoami = 0;   /* 上次读到的 WHO_AM_I (供诊断显示) */
 
 /*=========================================================================
  * 公开 API
  *=======================================================================*/
+
+uint8_t icm45686_get_last_whoami(void)
+{
+    return s_last_whoami;
+}
 
 bool icm45686_init(void)
 {
@@ -123,6 +129,7 @@ bool icm45686_init(void)
     /* 1. WHO_AM_I 自检: 预热读一次丢弃, 再读判断 */
     (void)icm_read_reg(ICM_REG_WHO_AM_I);   /* 首次读预热 SPI, 丢弃 */
     uint8_t who = icm_read_reg(ICM_REG_WHO_AM_I);
+    s_last_whoami = who;    /* 记录, 供 OLED 诊断显示 */
     if (who != ICM_WHO_AM_I_EXPECTED) {
         /* 自检失败: 打印实际读到的值, 跳过后续配置 (器件未响应, 配了也白配) */
         char msg[16];
