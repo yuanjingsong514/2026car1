@@ -137,6 +137,26 @@ uint8_t fmt_i16(char *buf, int16_t val)
     return i;
 }
 
+/* fmt_fix1 — 放大10倍的有符号值 → buf, 格式 "sIII.d" (符号+3位整数+'.'+1位小数)
+ * 输入 val_x10 表示真实值的 10 倍 (如 123 → "12.3", -5 → " -0.5")。
+ * 共 6 字符, 右对齐。供 OLED 显示带小数的物理量 (°/s、°) 使用。 */
+uint8_t fmt_fix1(char *buf, int16_t val_x10)
+{
+    uint8_t i = 0;
+    if (val_x10 < 0) { buf[i++] = '-'; val_x10 = -val_x10; }
+    else             { buf[i++] = ' '; }
+    uint16_t ip = (uint16_t)(val_x10 / 10);   /* 整数部分 */
+    uint8_t  fp = (uint8_t)(val_x10 % 10);    /* 小数部分 */
+    if (ip >= 100) buf[i++] = '0' + (ip / 100) % 10;
+    else           buf[i++] = ' ';
+    if (ip >= 10)  buf[i++] = '0' + (ip / 10)  % 10;
+    else           buf[i++] = ' ';
+    buf[i++] = '0' + (ip % 10);
+    buf[i++] = '.';
+    buf[i++] = '0' + fp;
+    return i;
+}
+
 /* fmt_i32 — int32_t → buf, 右对齐6位+符号 (编码器用) */
 uint8_t fmt_i32(char *buf, int32_t val)
 {

@@ -135,23 +135,23 @@ int main(void)
         if (tick >= 40) {
             tick = 0;
 
-            /*--- OLED: ICM 仪表盘 (原始/去偏/Yaw) ---*/
-            /* 第2行 RAW */
+            /*--- OLED: ICM 仪表盘 (真实物理量, 1位小数) ---*/
+            /* 第2行 RAW (°/s) — 131 LSB = 1°/s, ×10 给 fmt_fix1 */
             g_ob[0]='R'; g_ob[1]='A'; g_ob[2]='W'; g_ob[3]=':'; g_ob[4]=' ';
-            fmt_i16(g_ob + 5, icm45686_read_gyro_z_raw());
-            g_ob[10] = ' '; g_ob[11] = 0;
+            fmt_fix1(g_ob + 5, (int16_t)((int32_t)icm45686_read_gyro_z_raw() * 10 / 131));
+            g_ob[11] = 0;
             oled_show_string(2, 0, g_ob);
 
-            /* 第4行 GYR (卡尔曼滤波后) */
+            /* 第4行 GYR (°/s, 卡尔曼滤波后) */
             g_ob[0]='G'; g_ob[1]='Y'; g_ob[2]='R'; g_ob[3]=':'; g_ob[4]=' ';
-            fmt_i16(g_ob + 5, gyr_filt);
-            g_ob[10] = ' '; g_ob[11] = 0;
+            fmt_fix1(g_ob + 5, (int16_t)((int32_t)gyr_filt * 10 / 131));
+            g_ob[11] = 0;
             oled_show_string(4, 0, g_ob);
 
-            /* 第6行 YAW (0.1°) — 用每 tick 累加的局部值, 不重复调用 */
+            /* 第6行 YAW (°) — yaw 单位 0.1°, 即放大10倍的度数, 直接给 fmt_fix1 */
             g_ob[0]='Y'; g_ob[1]='A'; g_ob[2]='W'; g_ob[3]=':'; g_ob[4]=' ';
-            fmt_i16(g_ob + 5, yaw);
-            g_ob[10] = ' '; g_ob[11] = 0;
+            fmt_fix1(g_ob + 5, yaw);
+            g_ob[11] = 0;
             oled_show_string(6, 0, g_ob);
 
             /*--- UART 遥测帧 (循迹信息走串口, 不上 OLED) ---*/

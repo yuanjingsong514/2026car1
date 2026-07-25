@@ -22,6 +22,7 @@ void uart_putstr(const char *s);              /* null-terminated */
  *===========================================================================*/
 uint8_t fmt_i16(char *buf, int16_t val);      /* 4 位 + 符号 */
 uint8_t fmt_i32(char *buf, int32_t val);      /* 6 位 + 符号 (编码器用) */
+uint8_t fmt_fix1(char *buf, int16_t val_x10); /* 1位小数: val×10 → "sIII.d" (6字符) */
 
 /*===========================================================================
  * 遥测帧 (数据由内部从 sensor/line_track/encoder 全局读取, 调用方无需传参)
