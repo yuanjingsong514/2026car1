@@ -155,9 +155,11 @@ bool icm45686_init(void)
     }
 
     /* 2. 配置量程与 ODR (写时设备需 STANDBY/OFF, 默认即如此) */
-    /* GYRO_CONFIG0: 低4位=FS_SEL(±250dps=0x4), 高4位=ODR(200Hz=0x8) */
+    /* GYRO_CONFIG0: 高4位=FS_SEL(±250dps=0x4), 低4位=ODR(200Hz=0x8) — 核对自官方 regmap
+     *   ★ 早期版本把 FS/ODR 位置写反 (FS放低4位、ODR放高4位), 导致 FS=8(无效量程),
+     *     陀螺输出未定义垃圾 → 数值乱跳。现已纠正。 */
     icm_write_reg(ICM_REG_GYRO_CONFIG0,
-                  (ICM_GYRO_ODR_200HZ << 4) | ICM_GYRO_FS_250DPS);
+                  (ICM_GYRO_FS_250DPS << 4) | ICM_GYRO_ODR_200HZ);
     /* ACCEL 关闭 (本工程仅用陀螺 Z 轴), ACCEL_CONFIG0 默认 OFF */
     icm_write_reg(ICM_REG_ACCEL_CONFIG0, 0x00);
 

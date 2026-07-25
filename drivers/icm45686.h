@@ -53,7 +53,7 @@
  *=======================================================================*/
 #define ICM_REG_WHO_AM_I                0x72    /* 期望值 0xE9 */
 #define ICM_REG_PWR_MGMT0               0x10    /* [gyro_mode/accel_mode] */
-#define ICM_REG_GYRO_CONFIG0            0x1C    /* 低4=FS_SEL, 高4=ODR */
+#define ICM_REG_GYRO_CONFIG0            0x1C    /* 低4位=ODR, 高4位=FS_SEL (核对自官方 regmap) */
 #define ICM_REG_ACCEL_CONFIG0           0x1B
 #define ICM_REG_GYRO_DATA_Z1_UI         0x0A    /* Z 轴高字节 */
 #define ICM_REG_GYRO_DATA_Z0_UI         0x0B    /* Z 轴低字节 */
@@ -62,13 +62,13 @@
 #define ICM_GYRO_MODE_LN                0x03    /* 低噪声 (正常工作) */
 #define ICM_ACCEL_MODE_OFF              0x00
 
-/* GYRO_CONFIG0: FS_SEL (反序! 值越大量程越小) */
+/* GYRO_CONFIG0 高4位: FS_SEL (量程, 值越大量程越小) */
 #define ICM_GYRO_FS_250DPS              0x04
 #define ICM_GYRO_FS_500DPS              0x03
 #define ICM_GYRO_FS_1000DPS             0x02
 #define ICM_GYRO_FS_2000DPS             0x01
 
-/* GYRO_CONFIG0: ODR (高4位, 反序! 值越小越快) */
+/* GYRO_CONFIG0 低4位: ODR (输出速率, 值越小越快) */
 #define ICM_GYRO_ODR_200HZ              0x08
 
 /* 当前量程: ±250 dps → 灵敏度 131 LSB/(°/s) */
