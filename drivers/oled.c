@@ -25,7 +25,7 @@ static inline uint8_t sda_r(void) {
 }
 static void dly(void) { delay_cycles(40); }
 
-/*=== 共享软件 I2C 函数 (OLED + MPU6050 共用) ===*/
+/*=== 软件 I2C 函数 (OLED 独占) ===*/
 void i2c_sw_start(void) {
     sda_h(); scl_h(); dly(); sda_l(); dly(); scl_l();
 }

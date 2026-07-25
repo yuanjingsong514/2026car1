@@ -19,6 +19,7 @@
 #include "sensor.h"
 #include "uart_pid.h"
 #include "oled.h"
+#include "icm45686.h"
 #include "line_track.h"
 
 /*===========================================================================
@@ -59,14 +60,18 @@ int main(void)
     /* OLED 初始化 */
     oled_init();
 
+    /* ICM45686 初始化 + WHO_AM_I 自检 (内部 ~1s 零偏校准, 小车须静止) */
+    bool icm_ok = icm45686_init();
+
     /* 循迹控制器初始化 */
     line_track_init();
 
-    /* 上电启动消息 */
-    oled_show_string(0, 0, "LINE TRACK PD    ");
-    oled_show_string(2, 0, " BASE SPEED:200  ");
-    oled_show_string(4, 0, "Kp=.375 Kd=1.0   ");
-    oled_show_string(6, 0, " STARTING...     ");
+    /* OLED 仪表盘静态布局 + ICM 自检状态 */
+    oled_show_string(0, 0, icm_ok ? "ICM45686 OK      " : "ICM45686 FAIL    ");
+    oled_show_string(2, 0, "RAW :             ");
+    oled_show_string(4, 0, "GYR :             ");
+    oled_show_string(6, 0, "YAW :             ");
+    uart_putstr(icm_ok ? "ICM OK\r\n" : "ICM INIT FAIL\r\n");
 
     /*═══════════════════════════════════════════════════════════════
      * 阶段 1: 上电自检 (2s)
@@ -96,37 +101,40 @@ int main(void)
      *   每 200ms: OLED 显示 + 紧凑遥测帧 (详见 uart_pid_send_telemetry)
      *═══════════════════════════════════════════════════════════════*/
     uint16_t tick = 0;
-    int16_t  pos = 0, left = 0, right = 0;
+    int16_t  yaw = 0;
 
     while (1) {
         /*=== 循迹控制 ===*/
         line_track_run();
-        pos   = g_telem_pos;
-        left  = g_telem_left;
-        right = g_telem_right;
+
+        /*=== ICM Yaw 累加 (每 5ms, 与驱动内部 dt 假设一致) ===*/
+        yaw = icm45686_get_yaw();
 
         /*=== 每 200ms: OLED + UART 遥测 ===*/
         tick++;
         if (tick >= 40) {
             tick = 0;
 
-            /*--- OLED ---*/
-            g_ob[0] = 'P'; g_ob[1] = 'O'; g_ob[2] = 'S'; g_ob[3] = ':';
-            fmt_i16(g_ob + 4, pos);
-            g_ob[9]  = ' ';
-            g_ob[10] = 0;
+            /*--- OLED: ICM 仪表盘 (原始/去偏/Yaw) ---*/
+            /* 第2行 RAW */
+            g_ob[0]='R'; g_ob[1]='A'; g_ob[2]='W'; g_ob[3]=':'; g_ob[4]=' ';
+            fmt_i16(g_ob + 5, icm45686_read_gyro_z_raw());
+            g_ob[10] = ' '; g_ob[11] = 0;
             oled_show_string(2, 0, g_ob);
 
-            g_ob[0] = 'L'; g_ob[1] = ':';
-            fmt_i16(g_ob + 2, left);
-            g_ob[7] = ' ';
-            g_ob[8] = 'R'; g_ob[9] = ':';
-            fmt_i16(g_ob + 10, right);
-            g_ob[15] = ' ';
-            g_ob[16] = 0;
+            /* 第4行 GYR (去零偏) */
+            g_ob[0]='G'; g_ob[1]='Y'; g_ob[2]='R'; g_ob[3]=':'; g_ob[4]=' ';
+            fmt_i16(g_ob + 5, icm45686_read_gyro_z());
+            g_ob[10] = ' '; g_ob[11] = 0;
             oled_show_string(4, 0, g_ob);
 
-            /*--- UART 遥测帧 ---*/
+            /* 第6行 YAW (0.1°) — 用每 tick 累加的局部值, 不重复调用 */
+            g_ob[0]='Y'; g_ob[1]='A'; g_ob[2]='W'; g_ob[3]=':'; g_ob[4]=' ';
+            fmt_i16(g_ob + 5, yaw);
+            g_ob[10] = ' '; g_ob[11] = 0;
+            oled_show_string(6, 0, g_ob);
+
+            /*--- UART 遥测帧 (循迹信息走串口, 不上 OLED) ---*/
             uart_pid_send_telemetry();
         }
 

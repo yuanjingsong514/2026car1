@@ -31,6 +31,10 @@ const GPIO18 = GPIO.addInstance();
 const GPIO19 = GPIO.addInstance();
 const GPIO20 = GPIO.addInstance();
 const GPIO21 = GPIO.addInstance();
+const GPIO22 = GPIO.addInstance();
+const GPIO23 = GPIO.addInstance();
+const GPIO24 = GPIO.addInstance();
+const GPIO25 = GPIO.addInstance();
 const PWM    = scripting.addModule("/ti/driverlib/PWM", {}, false);
 const PWM1   = PWM.addInstance();
 const PWM2   = PWM.addInstance();
@@ -168,15 +172,37 @@ GPIO21.associatedPins[0].internalResistor = "PULL_UP";
 GPIO21.associatedPins[0].direction        = "INPUT";
 GPIO21.associatedPins[0].pin.$assign      = "PB16";
 
+GPIO22.$name                         = "ICM_CS";
+GPIO22.port                          = "PORTB";
+GPIO22.associatedPins[0].$name       = "PIN_CS";
+GPIO22.associatedPins[0].pin.$assign = "PB2";
+
+GPIO23.$name                         = "ICM_SCK";
+GPIO23.port                          = "PORTB";
+GPIO23.associatedPins[0].$name       = "PIN_SCK";
+GPIO23.associatedPins[0].pin.$assign = "PB3";
+
+GPIO24.$name                         = "ICM_MOSI";
+GPIO24.port                          = "PORTB";
+GPIO24.associatedPins[0].$name       = "PIN_MOSI";
+GPIO24.associatedPins[0].pin.$assign = "PB4";
+
+GPIO25.$name                              = "ICM_MISO";
+GPIO25.port                               = "PORTB";
+GPIO25.associatedPins[0].$name            = "PIN_MISO";
+GPIO25.associatedPins[0].direction        = "INPUT";
+GPIO25.associatedPins[0].internalResistor = "PULL_UP";
+GPIO25.associatedPins[0].pin.$assign      = "PB5";
+
 PWM1.$name                              = "MotorPWM_Left";
 PWM1.timerCount                         = 1600;
 PWM1.ccIndex                            = [0];
 PWM1.PWM_CHANNEL_0.$name                = "ti_driverlib_pwm_PWMTimerCC0";
+PWM1.ccp0PinConfig.$name                = "ti_driverlib_gpio_GPIOPinGeneric0";
 PWM1.ccp0PinConfig.direction            = scripting.forceWrite("OUTPUT");
 PWM1.ccp0PinConfig.hideOutputInversion  = scripting.forceWrite(false);
 PWM1.ccp0PinConfig.onlyInternalResistor = scripting.forceWrite(false);
 PWM1.ccp0PinConfig.passedPeripheralType = scripting.forceWrite("Digital");
-PWM1.ccp0PinConfig.$name                = "ti_driverlib_gpio_GPIOPinGeneric0";
 PWM1.peripheral.ccp0Pin.$assign         = "PA29";
 
 PWM2.$name                              = "MotorPWM_Right";

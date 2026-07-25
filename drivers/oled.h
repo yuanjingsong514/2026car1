@@ -21,7 +21,7 @@ void oled_clear(void);
 void oled_show_string(uint8_t page, uint8_t col, const char *str);
 void oled_show_char(uint8_t page, uint8_t col, char ch);
 
-/*=== 共享软件 I2C (MPU6050 也用) ===*/
+/*=== 软件 I2C 原语 (OLED 独占) ===*/
 void i2c_sw_start(void);
 void i2c_sw_stop(void);
 uint8_t i2c_sw_write(uint8_t data);
