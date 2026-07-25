@@ -202,16 +202,16 @@ int16_t icm45686_get_yaw(void)
 
     /* ★ 静止自动归零 (治零偏漂移):
      *   陀螺零偏会随温度/时间漂移, 开机一次校准不够。
-     *   当连续多拍 |gz| 小于阈值 (判为静止) 时, 缓慢地把 bias 追向当前 raw,
+     *   当连续多拍 |gz| 小于阈值 (判为静止) 时, 把 bias 追向当前 raw,
      *   使静止时 gyro 输出趋零, YAW 不再单向漂移。
      *   真正的转动 |gz| 远大于阈值, 不会误触发。
-     *   阈值 ~100 LSB (0.76°/s), 连续 40 拍 (200ms) 才确认静止, 追踪步长 /256 (慢收敛)。 */
+     *   阈值 ~150 LSB (1.1°/s), 连续 40 拍 (200ms) 确认静止, 追踪步长 /32 (快收敛~160ms)。 */
     static uint8_t still_cnt = 0;
-    if (gz > -100 && gz < 100) {
+    if (gz > -150 && gz < 150) {
         if (still_cnt < 255) still_cnt++;
         if (still_cnt >= 40) {
-            /* 指数移动平均, 每 5ms 微调 bias, 约 256×5ms≈1.3s 收敛 */
-            s_gyro_z_bias += (raw - s_gyro_z_bias) / 256;
+            /* 指数移动平均, 每 5ms 调 bias, /32 步长约 32×5ms=160ms 收敛 */
+            s_gyro_z_bias += (raw - s_gyro_z_bias) / 32.0f;
         }
     } else {
         still_cnt = 0;   /* 检测到转动, 立即退出静止状态 */
