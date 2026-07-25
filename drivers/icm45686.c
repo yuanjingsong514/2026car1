@@ -107,7 +107,7 @@ static void icm_gpio_init(void)
 /*=========================================================================
  * 内部状态
  *=======================================================================*/
-static int16_t s_gyro_z_bias = 0;   /* Z 轴零偏 (LSB), 静止校准得到 */
+static float s_gyro_z_bias = 0;      /* Z 轴零偏 (LSB), 静止校准 + 运行时自动追踪 */
 static int32_t s_yaw_x10 = 0;       /* Yaw 积分 (单位 0.1°) */
 static uint8_t s_last_whoami = 0;   /* 上次读到的 WHO_AM_I (供诊断显示) */
 uint8_t g_spi_err_count = 0;        /* 诊断: 连续100次读 WHO_AM_I 的错误次数 (0=通信完美) */
@@ -175,7 +175,7 @@ bool icm45686_init(void)
         sum += icm_read_gyro_z_raw();
         delay_cycles(CPUCLK_FREQ / 200);   /* 5ms → 共 ~1s */
     }
-    s_gyro_z_bias = (int16_t)(sum / 200);
+    s_gyro_z_bias = (float)sum / 200.0f;   /* float 存储, 供运行时自动追踪 */
     s_yaw_x10 = 0;
     return true;
 }
