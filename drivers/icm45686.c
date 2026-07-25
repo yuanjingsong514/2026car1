@@ -33,9 +33,11 @@ static inline uint8_t miso_r(void) {
     return DL_GPIO_readPins(ICM_MISO_PORT, ICM_MISO_PIN) ? 1 : 0;
 }
 
-/* SPI 半周期延时。32MHz 下 delay_cycles(2)≈62ns, 整字节(16 沿)≈2us,
- * 远低于 ICM-45686 SPI 时序上限 (24MHz)。取 2 保守稳定。 */
-static void spi_dly(void) { delay_cycles(2); }
+/* SPI 半周期延时。32MHz 下 delay_cycles(N) ≈ N*31ns。
+ * 早期取 2 (62ns) 太紧, 软件 GPIO 翻转 + ICM MISO 输出建立时间不足,
+ * 导致连续读 gyro 数据时偶发位错误 → 数值乱跳。
+ * 改取 8 (~250ns), 给 SCK 高电平和 MISO 建立充足裕量, 整字节 ~4us, 远够用。 */
+static void spi_dly(void) { delay_cycles(8); }
 
 /* 交换一字节 (写 MOSI 同时读 MISO, 全双工) */
 static uint8_t spi_xfer(uint8_t tx)
@@ -45,11 +47,12 @@ static uint8_t spi_xfer(uint8_t tx)
         /* Mode 0: SCK 空闲低, 数据在上升沿被从机采样, 故先摆数据再拉高 */
         if (tx & 0x80) mosi_h(); else mosi_l();
         tx <<= 1;
-        spi_dly();
+        spi_dly();                 /* MOSI 建立时间 */
         sck_h();
-        spi_dly();
-        rx = (rx << 1) | miso_r();   /* 上升沿采样 MISO */
+        spi_dly();                 /* SCK 高电平: 等 ICM 在 MISO 上输出数据 */
+        rx = (rx << 1) | miso_r(); /* 上升沿后采样 MISO (此时数据已稳定) */
         sck_l();
+        spi_dly();                 /* SCK 低电平: 保证最小周期, 防边沿过快 */
     }
     return rx;
 }
