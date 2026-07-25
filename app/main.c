@@ -4,11 +4,14 @@
  *
  * 上电等待2s后自动开始循迹。
  *
- * 控制: 位置PD(微分先行) → PWM限幅+斜坡 → 弯道自动降速
+ * 控制: 位置PD(微分先行) → PWM限幅 → 弯道自动降速
  *
  * 串口遥测 (UART1 PB6=TX, 115200 8N1):
  *   上电2s内: 每500ms输出传感器自检
  *   运行后:   每200ms输出紧凑遥测帧
+ *
+ *   串口收发/帧组装由 uart 模块 (uart_pid.*) 封装, 本文件只做:
+ *     初始化 → 上电自检阶段 → 循迹运行主循环 (控制 + OLED + 遥测调度)
  */
 
 #include "system.h"
@@ -24,146 +27,9 @@
 #define POWERON_DELAY_MS        2000    /* 上电等待时间 (ms)              */
 
 /*===========================================================================
- * 全局遥测缓冲区 (static 避免栈溢出)
+ * 全局缓冲区 (static 避免栈溢出)
  *===========================================================================*/
-static char g_uart_buf[80];    /* 遥测帧缓冲区 (非栈) */
 static char g_ob[22];          /* OLED 格式化缓冲区    */
-
-/*===========================================================================
- * UART 中断: 传感器数据接收 + 错误恢复
- *
- * ★ 关键: 必须处理所有已使能/可能触发的中断源, 否则未清除的中断标志
- *        会导致中断风暴 → 系统锁死。
- *===========================================================================*/
-void UART1_IRQHandler(void)
-{
-    uint32_t iidx = DL_UART_Main_getPendingInterrupt(PID_UART_INST);
-
-    switch (iidx) {
-    case DL_UART_MAIN_IIDX_RX:
-        /* 接收传感器数据 */
-        sensor_feed_byte(DL_UART_receiveData(PID_UART_INST));
-        break;
-
-    case DL_UART_MAIN_IIDX_TX:
-        /* TX 完成 — 关闭 TX 中断 (平时发送用忙等, 不依赖中断) */
-        DL_UART_disableInterrupt(PID_UART_INST, DL_UART_INTERRUPT_TX);
-        break;
-
-    case DL_UART_MAIN_IIDX_RX_TIMEOUT_ERROR:
-        /* 接收超时 — 清除标志即可 */
-        DL_UART_clearInterruptStatus(PID_UART_INST,
-            DL_UART_INTERRUPT_RX_TIMEOUT_ERROR);
-        break;
-
-    case DL_UART_MAIN_IIDX_OVERRUN_ERROR:
-        /* RX FIFO 溢出 — 读出残留数据 + 清标志, 防止锁死 */
-        DL_UART_clearInterruptStatus(PID_UART_INST,
-            DL_UART_INTERRUPT_OVERRUN_ERROR);
-        break;
-
-    case DL_UART_MAIN_IIDX_PARITY_ERROR:
-    case DL_UART_MAIN_IIDX_FRAMING_ERROR:
-    case DL_UART_MAIN_IIDX_BREAK_ERROR:
-    case DL_UART_MAIN_IIDX_NOISE_ERROR:
-        /* 通信错误 — 一律清除, 不让错误中断卡住系统 */
-        DL_UART_clearInterruptStatus(PID_UART_INST,
-            (DL_UART_INTERRUPT_PARITY_ERROR | DL_UART_INTERRUPT_FRAMING_ERROR |
-             DL_UART_INTERRUPT_BREAK_ERROR | DL_UART_INTERRUPT_NOISE_ERROR));
-        break;
-
-    default:
-        /* 未知中断源 — 清除 RX/TX/所有错误, 安全兜底 */
-        DL_UART_clearInterruptStatus(PID_UART_INST,
-            (DL_UART_INTERRUPT_RX | DL_UART_INTERRUPT_TX |
-             DL_UART_INTERRUPT_RX_TIMEOUT_ERROR |
-             DL_UART_INTERRUPT_OVERRUN_ERROR |
-             DL_UART_INTERRUPT_PARITY_ERROR |
-             DL_UART_INTERRUPT_FRAMING_ERROR |
-             DL_UART_INTERRUPT_BREAK_ERROR |
-             DL_UART_INTERRUPT_NOISE_ERROR));
-        break;
-    }
-}
-
-/*===========================================================================
- * fmt_i16 — 格式化 int16_t → buf, 右对齐4位+符号, 返回字节数
- *===========================================================================*/
-static uint8_t fmt_i16(char *buf, int16_t val)
-{
-    uint8_t i = 0;
-    if (val < 0) { buf[i++] = '-'; val = -val; }
-    else         { buf[i++] = ' '; }
-    if (val >= 1000) buf[i++] = '0' + (val / 1000) % 10;
-    else             buf[i++] = ' ';
-    if (val >= 100)  buf[i++] = '0' + (val / 100)  % 10;
-    else             buf[i++] = ' ';
-    if (val >= 10)   buf[i++] = '0' + (val / 10)   % 10;
-    else             buf[i++] = ' ';
-    buf[i++] = '0' + (val % 10);
-    return i;
-}
-
-/*===========================================================================
- * fmt_i32 — 格式化 int32_t → buf, 右对齐6位+符号 (编码器用)
- *===========================================================================*/
-static uint8_t fmt_i32(char *buf, int32_t val)
-{
-    uint8_t i = 0;
-    if (val < 0) { buf[i++] = '-'; val = -val; }
-    else         { buf[i++] = ' '; }
-    if (val >= 100000) buf[i++] = '0' + (val / 100000) % 10;
-    else               buf[i++] = ' ';
-    if (val >= 10000)  buf[i++] = '0' + (val / 10000)  % 10;
-    else               buf[i++] = ' ';
-    if (val >= 1000)   buf[i++] = '0' + (val / 1000)   % 10;
-    else               buf[i++] = ' ';
-    if (val >= 100)    buf[i++] = '0' + (val / 100)    % 10;
-    else               buf[i++] = ' ';
-    if (val >= 10)     buf[i++] = '0' + (val / 10)     % 10;
-    else               buf[i++] = ' ';
-    buf[i++] = '0' + (val % 10);
-    return i;
-}
-
-/*===========================================================================
- * uart_putc — 发送单个字符 (忙等 TX FIFO 有空间)
- *
- * ★ 用 isTXFIFOFull 而非 transmitDataBlocking:
- *   - transmitDataBlocking 内部会开 TX 中断, 容易和 ISR 冲突
- *   - 直接写 TXDATA + 等 FIFO 有空间, 最简洁稳定
- *===========================================================================*/
-static void uart_putc(char c)
-{
-    while (DL_UART_isTXFIFOFull(PID_UART_INST)) { }
-    DL_UART_transmitData(PID_UART_INST, (uint8_t)c);
-}
-
-/*===========================================================================
- * uart_puts — 发送字符串
- *===========================================================================*/
-static void uart_puts(const char *s, uint8_t len)
-{
-    for (uint8_t i = 0; i < len; i++)
-        uart_putc(s[i]);
-}
-
-/*===========================================================================
- * uart_putnl — 发送换行
- *===========================================================================*/
-static void uart_putnl(void)
-{
-    uart_putc('\r');
-    uart_putc('\n');
-}
-
-/*===========================================================================
- * uart_putstr — 发送 null-terminated 字符串
- *===========================================================================*/
-static void uart_putstr(const char *s)
-{
-    while (*s) uart_putc(*s++);
-}
 
 /*===========================================================================
  * 主函数
@@ -218,38 +84,7 @@ int main(void)
 
         if (selfchk >= 100) {
             selfchk = 0;
-
-            uint8_t n = 0;
-            g_uart_buf[n++] = 'S';
-            g_uart_buf[n++] = ',';
-
-            /* blackcnt */
-            uint8_t bc = sensor_get_black_count();
-            if (bc >= 10) g_uart_buf[n++] = '0' + (bc / 10);
-            else          g_uart_buf[n++] = '0';
-            g_uart_buf[n++] = '0' + (bc % 10);
-            g_uart_buf[n++] = ',';
-
-            /* [12bit] */
-            g_uart_buf[n++] = '[';
-            for (uint8_t s = 0; s < 12; s++)
-                g_uart_buf[n++] = sensor_get_raw(s) ? '1' : '0';
-            g_uart_buf[n++] = ']';
-            g_uart_buf[n++] = ',';
-
-            /* position */
-            int16_t raw_pos = sensor_get_last_position();
-            n += fmt_i16(g_uart_buf + n, raw_pos);
-
-            /* enc */
-            g_uart_buf[n++] = ',';
-            n += fmt_i32(g_uart_buf + n, g_enc_left_count);
-            g_uart_buf[n++] = ',';
-            n += fmt_i32(g_uart_buf + n, g_enc_right_count);
-
-            g_uart_buf[n++] = '\r';
-            g_uart_buf[n++] = '\n';
-            uart_puts(g_uart_buf, n);
+            uart_pid_send_selfcheck();
         }
     }
 
@@ -258,16 +93,7 @@ int main(void)
 
     /*═══════════════════════════════════════════════════════════════
      * 阶段 2: 循迹运行
-     *
-     *   每 200ms 输出紧凑遥测:
-     *   T,pos,base,diff,left,right,P,D,lost,encL,encR,[11s],bc
-     *
-     *   字段: pos=位置(-550~550) base=基础速度(200) diff=PD差速量
-     *         left/right=实际PWM P=P项(整数移位) D=D项(整数移位)
-     *         lost=丢线 encL/encR=编码器 [12s]=传感器二进制 bc=黑线数
-     *
-     *   约 70~75 字节/帧, 115200下 ~6.5ms 发完,
-     *   不会阻塞下一个 5ms 控制周期太久。
+     *   每 200ms: OLED 显示 + 紧凑遥测帧 (详见 uart_pid_send_telemetry)
      *═══════════════════════════════════════════════════════════════*/
     uint16_t tick = 0;
     int16_t  pos = 0, left = 0, right = 0;
@@ -300,45 +126,8 @@ int main(void)
             g_ob[16] = 0;
             oled_show_string(4, 0, g_ob);
 
-            /*--- UART 遥测 (紧凑格式) ---*/
-            int16_t dbg_p, dbg_d, dbg_base, dbg_diff;
-            uint8_t dbg_lost;
-
-            line_track_get_debug(&dbg_p, &dbg_d, &dbg_base, &dbg_diff, &dbg_lost);
-
-            uint8_t n = 0;
-
-            /* T,pos,base,diff,left,right,P,D,lost,encL,encR,[12s],bc */
-            g_uart_buf[n++] = 'T';
-
-            g_uart_buf[n++] = ','; n += fmt_i16(g_uart_buf + n, pos);
-            g_uart_buf[n++] = ','; n += fmt_i16(g_uart_buf + n, dbg_base);
-            g_uart_buf[n++] = ','; n += fmt_i16(g_uart_buf + n, dbg_diff);
-            g_uart_buf[n++] = ','; n += fmt_i16(g_uart_buf + n, left);
-            g_uart_buf[n++] = ','; n += fmt_i16(g_uart_buf + n, right);
-            g_uart_buf[n++] = ','; n += fmt_i16(g_uart_buf + n, dbg_p);
-            g_uart_buf[n++] = ','; n += fmt_i16(g_uart_buf + n, dbg_d);
-            g_uart_buf[n++] = ','; g_uart_buf[n++] = dbg_lost ? '1' : '0';
-            g_uart_buf[n++] = ','; n += fmt_i32(g_uart_buf + n, g_enc_left_count);
-            g_uart_buf[n++] = ','; n += fmt_i32(g_uart_buf + n, g_enc_right_count);
-
-            /* [12bit] — 紧凑, 无空格 */
-            g_uart_buf[n++] = ','; g_uart_buf[n++] = '[';
-            for (uint8_t s = 0; s < 12; s++)
-                g_uart_buf[n++] = sensor_get_raw(s) ? '1' : '0';
-            g_uart_buf[n++] = ']';
-
-            /* blackcnt */
-            g_uart_buf[n++] = ','; {
-                uint8_t bc = sensor_get_black_count();
-                if (bc >= 10) g_uart_buf[n++] = '0' + (bc / 10);
-                else          g_uart_buf[n++] = '0';
-                g_uart_buf[n++] = '0' + (bc % 10);
-            }
-
-            g_uart_buf[n++] = '\r';
-            g_uart_buf[n++] = '\n';
-            uart_puts(g_uart_buf, n);
+            /*--- UART 遥测帧 ---*/
+            uart_pid_send_telemetry();
         }
 
         /*=== 5ms 延时 ===*/
