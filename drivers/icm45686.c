@@ -197,7 +197,29 @@ int16_t icm45686_get_yaw(void)
      * Δyaw(0.1°) = gyro(LSB) / 131(LSB/(°/s)) × 0.005(s) × 10
      *            = gyro × 50 / 13100  ≈ gyro × 1 / 262
      * 用 32 位累加避免溢出, 返回时饱和到 int16_t。 */
-    int16_t gz = icm_read_gyro_z_raw() - s_gyro_z_bias;
+    int16_t raw = icm_read_gyro_z_raw();
+    int16_t gz = raw - s_gyro_z_bias;
+
+    /* ★ 静止自动归零 (治零偏漂移):
+     *   陀螺零偏会随温度/时间漂移, 开机一次校准不够。
+     *   当连续多拍 |gz| 小于阈值 (判为静止) 时, 缓慢地把 bias 追向当前 raw,
+     *   使静止时 gyro 输出趋零, YAW 不再单向漂移。
+     *   真正的转动 |gz| 远大于阈值, 不会误触发。
+     *   阈值 ~100 LSB (0.76°/s), 连续 40 拍 (200ms) 才确认静止, 追踪步长 /256 (慢收敛)。 */
+    static uint8_t still_cnt = 0;
+    if (gz > -100 && gz < 100) {
+        if (still_cnt < 255) still_cnt++;
+        if (still_cnt >= 40) {
+            /* 指数移动平均, 每 5ms 微调 bias, 约 256×5ms≈1.3s 收敛 */
+            s_gyro_z_bias += (raw - s_gyro_z_bias) / 256;
+        }
+    } else {
+        still_cnt = 0;   /* 检测到转动, 立即退出静止状态 */
+    }
+
+    /* 用更新后的 bias 重算 gz (静止时 gz 趋近 0, 漂移被抑制) */
+    gz = raw - s_gyro_z_bias;
+
     s_yaw_x10 += (int32_t)gz * 50 / 13100;
 
     if (s_yaw_x10 > 32767)  s_yaw_x10 = 32767;
