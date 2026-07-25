@@ -114,6 +114,7 @@ static void icm_gpio_init(void)
 static int16_t s_gyro_z_bias = 0;   /* Z 轴零偏 (LSB), 静止校准得到 */
 static int32_t s_yaw_x10 = 0;       /* Yaw 积分 (单位 0.1°) */
 static uint8_t s_last_whoami = 0;   /* 上次读到的 WHO_AM_I (供诊断显示) */
+uint8_t g_spi_err_count = 0;        /* 诊断: 连续100次读 WHO_AM_I 的错误次数 (0=通信完美) */
 
 /*=========================================================================
  * 公开 API
@@ -145,6 +146,16 @@ bool icm45686_init(void)
         msg[n++] = '\r'; msg[n++] = '\n';
         uart_puts(msg, n);
         return false;
+    }
+
+    /* 1.5 诊断: 连续读 WHO_AM_I 100 次, 统计错误数, 判断 SPI 通信稳定性
+     *    err=0  → 通信完美, gyro 乱跳是数据寄存器/逻辑问题
+     *    err>0  → SPI 通信不稳 (硬件/时序/信号完整性), 延时再改也没用 */
+    g_spi_err_count = 0;
+    for (uint8_t i = 0; i < 100; i++) {
+        if (icm_read_reg(ICM_REG_WHO_AM_I) != ICM_WHO_AM_I_EXPECTED)
+            g_spi_err_count++;
+        delay_cycles(CPUCLK_FREQ / 1000);   /* 1ms 间隔 */
     }
 
     /* 2. 配置量程与 ODR (写时设备需 STANDBY/OFF, 默认即如此) */

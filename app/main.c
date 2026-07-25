@@ -69,7 +69,13 @@ int main(void)
 
     /* OLED 仪表盘静态布局 + ICM 自检状态 */
     if (icm_ok) {
-        oled_show_string(0, 0, "ICM45686 OK      ");
+        /* 显示 SPI 通信质量: 连续100次读 WHO_AM_I 的错误数 (0=完美) */
+        extern uint8_t g_spi_err_count;
+        char line0[18] = "ICM ERR   /100    ";   /* 17字符+\0 */
+        line0[7]  = '0' + (g_spi_err_count / 10) % 10;
+        line0[8]  = '0' + g_spi_err_count % 10;
+        if (g_spi_err_count < 10) line0[7] = ' ';
+        oled_show_string(0, 0, line0);
     } else {
         /* 失败时把读到的 WHO_AM_I 值显示出来, 便于诊断 (00=MISO全低, FF=MISO全高) */
         uint8_t who = icm45686_get_last_whoami();
