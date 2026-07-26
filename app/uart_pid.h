@@ -23,11 +23,21 @@ void uart_putstr(const char *s);              /* null-terminated */
 uint8_t fmt_i16(char *buf, int16_t val);      /* 4 位 + 符号 */
 uint8_t fmt_i32(char *buf, int32_t val);      /* 6 位 + 符号 (编码器用) */
 uint8_t fmt_fix1(char *buf, int16_t val_x10); /* 1位小数: val×10 → "sIII.d" (6字符) */
+uint8_t fmt_u8_hex(char *buf, uint8_t val);   /* 2 位十六进制 (如 "E9")       */
+uint8_t fmt_u8_dec(char *buf, uint8_t val);   /* 最多3位十进制 (0~255)        */
+uint8_t fmt_u16_dec(char *buf, uint16_t val); /* 最多5位十进制 (0~65535)      */
 
 /*===========================================================================
  * 遥测帧 (数据由内部从 sensor/line_track/encoder 全局读取, 调用方无需传参)
  *===========================================================================*/
 void uart_pid_send_selfcheck(void);           /* 'S,...'  上电自检帧 */
 void uart_pid_send_telemetry(void);           /* 'T,...'  运行遥测帧 */
+
+/*===========================================================================
+ * 对外数据串口演示 (复用 UART1/PB6=TX)
+ *   周期性把 "123456" 发出去, 供外部设备 (如另一片接 OLED 的 MCU) 接收显示。
+ *   借鉴 chhol_stm32 的 "对外串口" 思路, 用 MSPM0 DriverLib 实现。
+ *===========================================================================*/
+void uart_send_oled_demo(void);               /* 发送 "123456\r\n"        */
 
 #endif /* __UART_PID_H__ */

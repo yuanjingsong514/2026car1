@@ -178,6 +178,42 @@ uint8_t fmt_i32(char *buf, int32_t val)
 }
 
 /*===========================================================================
+ * ICM 测试辅助格式化 (新)
+ *===========================================================================*/
+
+/* fmt_u8_hex — uint8_t → 2位十六进制 (如 "E9", "0A") */
+uint8_t fmt_u8_hex(char *buf, uint8_t val)
+{
+    buf[0] = "0123456789ABCDEF"[(val >> 4) & 0x0F];
+    buf[1] = "0123456789ABCDEF"[val & 0x0F];
+    return 2;
+}
+
+/* fmt_u8_dec — uint8_t → 最多3位十进制 (0~255), 右对齐, 始终3字符 */
+uint8_t fmt_u8_dec(char *buf, uint8_t val)
+{
+    uint8_t i = 0;
+    if (val >= 100) buf[i++] = '0' + (val / 100) % 10;
+    else            buf[i++] = ' ';
+    if (val >= 10)  buf[i++] = '0' + (val / 10)  % 10;
+    else            buf[i++] = ' ';
+    buf[i++] = '0' + (val % 10);
+    return i;
+}
+
+/* fmt_u16_dec — uint16_t → 最多5位十进制 (0~65535) */
+uint8_t fmt_u16_dec(char *buf, uint16_t val)
+{
+    uint8_t i = 0;
+    if (val >= 10000) buf[i++] = '0' + (val / 10000) % 10;
+    if (val >= 1000)  buf[i++] = '0' + (val / 1000)  % 10;
+    if (val >= 100)   buf[i++] = '0' + (val / 100)   % 10;
+    if (val >= 10)    buf[i++] = '0' + (val / 10)    % 10;
+    buf[i++] = '0' + (val % 10);
+    return i;
+}
+
+/*===========================================================================
  * 初始化
  *===========================================================================*/
 void uart_pid_init(void)
@@ -281,4 +317,22 @@ void uart_pid_send_telemetry(void)
     g_uart_buf[n++] = '\r';
     g_uart_buf[n++] = '\n';
     uart_puts(g_uart_buf, n);
+}
+
+/*===========================================================================
+ * 对外数据串口演示
+ *
+ *   复用 UART1 (PB6=TX, 115200 8N1), 周期性发送 "123456\r\n"。
+ *   外部设备 (另一片 MCU + OLED, 或 USB-TTL + 上位机) 收到后显示 "123456"。
+ *
+ *   借鉴参考工程 D:\BaiduNetdiskDownload\chhol_stm32 的 "对外串口" 思路:
+ *     该工程用 STM32 USART2 (PA2=TX) 做对外输出;
+ *     本工程是 MSPM0G3507, 用 DriverLib 的忙等发送 (uart_putc), 不依赖中断,
+ *     与现有 PID_UART 收发共存于同一外设。
+ *===========================================================================*/
+void uart_send_oled_demo(void)
+{
+    /* "123456" + 换行 — 对端按行解析即可显示 */
+    static const char demo[] = "123456\r\n";
+    uart_putstr(demo);
 }

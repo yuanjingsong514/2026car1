@@ -18,11 +18,38 @@ static uint8_t s_buf[12];
 static uint8_t s_idx = 0;
 static uint8_t s_rx   = 0;  /* 0=等'#' 1=收数据 */
 
+/* 接收端行缓冲写指针 (RX_DISPLAY_MODE 用) */
+static uint8_t s_rxline_idx = 0;
+
 /*===========================================================================
  * 喂一个字节给传感器解析器 — 由 UART ISR 调用
+ *
+ * ★ RX_DISPLAY_MODE=1 时, 走"行缓冲"分支: 把可显字符累积进 g_rx_line,
+ *   遇 \n 结束并置 g_rx_line_ready, 供 main 读取后显示到 OLED。
+ *   (传感器 '#'..'!' 协议分支保留, 仅循迹模式用, 接收端不会进入)
  *===========================================================================*/
 void sensor_feed_byte(uint8_t b)
 {
+#if RX_DISPLAY_MODE
+    /*=== 接收端: 行缓冲 ===*/
+    if (b == '\n') {
+        g_rx_line[s_rxline_idx] = '\0';     /* 截断成 C 字符串 */
+        g_rx_line_ready = 1;
+        s_rxline_idx = 0;
+        return;
+    }
+    if (b == '\r') {
+        return;                             /* 忽略 CR, 以 \n 为行尾 */
+    }
+    if (s_rxline_idx < (RX_LINE_MAX - 1)) {
+        g_rx_line[s_rxline_idx++] = (char)b;
+    } else {
+        /* 溢出: 丢弃本行, 重新等下一行 */
+        s_rxline_idx = 0;
+    }
+    return;
+#else
+    /*=== 循迹模式: 12 路灰度传感器 '#'..'!' 协议 ===*/
     if (!s_rx) {
         if (b == '#') { s_rx = 1; s_idx = 0; }
         return;
@@ -40,6 +67,7 @@ void sensor_feed_byte(uint8_t b)
         s_buf[s_idx++] = b;
     else
         s_rx = 0;
+#endif
 }
 
 /*===========================================================================

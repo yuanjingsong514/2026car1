@@ -175,17 +175,17 @@ GPIO21.associatedPins[0].pin.$assign      = "PB16";
 GPIO22.$name                         = "ICM_CS";
 GPIO22.port                          = "PORTB";
 GPIO22.associatedPins[0].$name       = "PIN_CS";
-GPIO22.associatedPins[0].pin.$assign = "PB2";
+GPIO22.associatedPins[0].pin.$assign = "PB4";
 
 GPIO23.$name                         = "ICM_SCK";
 GPIO23.port                          = "PORTB";
 GPIO23.associatedPins[0].$name       = "PIN_SCK";
-GPIO23.associatedPins[0].pin.$assign = "PB3";
+GPIO23.associatedPins[0].pin.$assign = "PB2";
 
 GPIO24.$name                         = "ICM_MOSI";
 GPIO24.port                          = "PORTB";
 GPIO24.associatedPins[0].$name       = "PIN_MOSI";
-GPIO24.associatedPins[0].pin.$assign = "PB4";
+GPIO24.associatedPins[0].pin.$assign = "PB3";
 
 GPIO25.$name                              = "ICM_MISO";
 GPIO25.port                               = "PORTB";

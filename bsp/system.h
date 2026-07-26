@@ -44,6 +44,21 @@ extern volatile int16_t  g_telem_left;
 extern volatile int16_t  g_telem_right;
 
 /*===========================================================================
+ * 接收端行缓冲 (RX_DISPLAY_MODE 用)
+ *   UART1 RX 收到的字节由 sensor_feed_byte 累积成一行, 遇 \n 结束。
+ *   g_rx_line_ready=1 表示 g_rx_line 有新的一行可显示, main 读取后清零。
+ *
+ * ★ RX_DISPLAY_MODE 编译开关 (改这里切换发送端/接收端角色):
+ *     0 = 发送端 / 循迹模式 (默认, 不动现有行为)
+ *     1 = 接收端: UART1 只收一行字符串显示到 OLED, 不跑传感器/循迹
+ *===========================================================================*/
+#define RX_DISPLAY_MODE         1       /* 1=接收端, 0=发送端/循迹 */
+
+#define RX_LINE_MAX             32      /* 单行最大长度 (含末尾 \0) */
+extern volatile char     g_rx_line[RX_LINE_MAX];
+extern volatile uint8_t  g_rx_line_ready;
+
+/*===========================================================================
  * 函数声明
  *===========================================================================*/
 void encoder_interrupt_init(void);
