@@ -22,6 +22,22 @@ static uint8_t s_rx   = 0;  /* 0=等'#' 1=收数据 */
 static uint8_t s_rxline_idx = 0;
 
 /*===========================================================================
+ * 诊断计数器 (非 static, 调试器按符号直接看) — 排查"传感器收没收到数据"
+ *   g_rx_byte_total  : ISR 进来的字节总数 (不管对错, 只要中断触发就+1)
+ *   g_rx_last_byte   : 最近一次收到的原始字节
+ *   g_rx_frame_ok    : 帧头#+12位+! 全对上、成功解析的帧数 (在涨=协议对)
+ *   g_rx_frame_fail  : 找到帧头后中途出错 (非0/1字符或帧尾不对)
+ * 全白不变化时, 看这四个值定位故障层:
+ *   byte_total=0     → 中断没触发 → 接线/波特率/UART未使能
+ *   byte_total>0 但 frame_ok=0 → 收到字节但解析失败 → 波特率偏差或协议不符
+ *   frame_ok 在涨但灰度全白 → 极性/显示问题 (少见)
+ *===========================================================================*/
+volatile uint32_t g_rx_byte_total = 0;
+volatile uint8_t  g_rx_last_byte  = 0;
+volatile uint32_t g_rx_frame_ok   = 0;
+volatile uint32_t g_rx_frame_fail = 0;
+
+/*===========================================================================
  * 喂一个字节给传感器解析器 — 由 UART ISR 调用
  *
  * ★ RX_DISPLAY_MODE=1 时, 走"行缓冲"分支: 把可显字符累积进 g_rx_line,
@@ -50,6 +66,9 @@ void sensor_feed_byte(uint8_t b)
     return;
 #else
     /*=== 循迹模式: 12 路灰度传感器 '#'..'!' 协议 ===*/
+    g_rx_byte_total++;
+    g_rx_last_byte = b;
+
     if (!s_rx) {
         if (b == '#') { s_rx = 1; s_idx = 0; }
         return;
@@ -59,14 +78,17 @@ void sensor_feed_byte(uint8_t b)
         for (uint8_t i = 0; i < 12; i++)
             g_binary[i] = (s_buf[i] == '1') ? 1 : 0;
         g_ready = 1;
+        g_rx_frame_ok++;
         s_rx = 0;
         return;
     }
 
     if ((b == '0' || b == '1') && s_idx < 12)
         s_buf[s_idx++] = b;
-    else
+    else {
+        g_rx_frame_fail++;
         s_rx = 0;
+    }
 #endif
 }
 

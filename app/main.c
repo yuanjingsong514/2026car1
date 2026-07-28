@@ -1,21 +1,21 @@
 /**
  * @file    main.c
- * @brief   循迹小车 — 位置PD控制 + OLED显示 + 精简串口遥测
+ * @brief   循迹小车 — 位置PD控制 + OLED显示 + UART遥测
+ *           + ICM45686 陀螺仪 + 卡尔曼滤波
+ *           + AT8236 电机驱动 + 编码器 + 舵机 + S2启停 + VM电压检测
  *
- * 上电等待2s后自动开始循迹。
+ * 上电等待2s后按S2启动循迹。
  *
- * 控制: 位置PD(微分先行) → PWM限幅 → 弯道自动降速
- *
- * 串口遥测 (UART1 PB6=TX, 115200 8N1):
- *   上电2s内: 每500ms输出传感器自检
- *   运行后:   每200ms输出紧凑遥测帧
- *
- *   串口收发/帧组装由 uart 模块 (uart_pid.*) 封装, 本文件只做:
- *     初始化 → 上电自检阶段 → 循迹运行主循环 (控制 + OLED + 遥测调度)
+ * 控制: 位置PD(微分先行) → PWM百分比限幅 → AT8236 电机
+ * 舵机: 大偏移时辅助转向，小偏移时保持中位
  */
 
 #include "system.h"
 #include "motor.h"
+#include "encoder.h"
+#include "steering.h"
+#include "start_switch.h"
+#include "vm_sense.h"
 #include "sensor.h"
 #include "uart_pid.h"
 #include "oled.h"
@@ -27,397 +27,275 @@
 /*===========================================================================
  * 配置
  *===========================================================================*/
-#define ICM_TEST_MODE           1       /* 1=ICM独立测试, 0=正常循迹模式   */
+#define ICM_TEST_MODE           0       /* 1=ICM独立测试, 0=正常循迹模式   */
+#define OLED_TEST_MODE          0       /* 1=OLED纯点灯诊断, 0=正常循迹    */
 #define POWERON_DELAY_MS        2000    /* 上电等待时间 (ms)              */
+
+/* 主循环周期：5ms (200Hz) */
+#define CONTROL_LOOP_DELAY_CYCLES (CPUCLK_FREQ / 200)
+
+/* VM 电压采样周期：每 25 个 tick (0.5s) 测一次 */
+#define VM_SENSE_PERIOD_TICKS 25u
+
+/* 陀螺仪诊断统计周期：每 200 个 tick (1s) */
+#define STAT_DISPLAY_TICKS 200u
+
+/* OLED 遥测周期：每 40 个 tick (200ms) */
+#define OLED_TELEM_TICKS 40u
+
+/* 自检周期：每 100 个 tick (500ms) */
+#define SELFCHECK_TICKS 100u
+
+/*===========================================================================
+ * 12路灰度传感器 — 中间/外侧分区边界
+ *
+ * 中间2路（探头 index 5~6）对应的 position_index 范围是 -0.5~+0.5；
+ * 超出这个范围就是外侧10路，舵机介入修正。
+ * 这个值应与 sensor.c 的权重表对齐（12探头，weight_i=i-5.5，加权平均）。
+ *===========================================================================*/
+#define GRAYSCALE_MIDDLE_ZONE_MAX_ABS_POSITION 0.3f
+#define GRAYSCALE_MAX_ABS_POSITION 5.5f
+
+/*===========================================================================
+ * 舵机 + 后轮差速协同循迹策略
+ *
+ *  探头编号（站在车后往前看）：0=车最左 ... 5,6=中间 ... 11=车最右
+ *   - 左外侧 3 路（探头 0/1/2）触发：舵机打满左 + 后轮强左转差速
+ *   - 右外侧 3 路（探头 9/10/11）触发：舵机打满右 + 后轮强右转差速
+ *   - 中间区/过渡区（探头 3~8）：舵机按位置线性 + line_track 正常 PD 差速
+ *
+ *  外侧打死转弯时的后轮速度（百分比，对齐 LINE_MAX_SPEED/LINE_MIN_SPEED 量级）：
+ *   - 外侧轮（转弯外圈）给 OUTER_WHEEL_PCT，内侧轮（内圈）给 INNER_WHEEL_PCT
+ *===========================================================================*/
+#define OUTER_WHEEL_PCT        70      /* 外侧打死转弯时，外圈轮速度%       */
+#define INNER_WHEEL_PCT        25      /* 外侧打死转弯时，内圈轮速度%（丝滑：不断电）*/
 
 /*===========================================================================
  * 全局缓冲区 (static 避免栈溢出)
  *===========================================================================*/
-static char g_ob[22];          /* OLED 格式化缓冲区    */
+static char g_ob[26];          /* OLED 格式化缓冲区 (行0用到24字节)    */
 
 #if RX_DISPLAY_MODE
 /*===========================================================================
  * ★ 接收端模式 (RX_DISPLAY_MODE = 1)
- *
- *   角色: 接收无线模块透传过来的串口数据, 显示到 OLED。
- *   数据流: 发送端 MCU ──PB6(TX)──► 无线模块A ─·无线·► 无线模块B
- *           ──► 本机 PB7(RX) ──► UART1 ISR ──► sensor_feed_byte (行缓冲)
- *           ──► g_rx_line ──► OLED 显示
- *
- *   协议: 发送端每 200ms 发一行 "123456\r\n", 本端按 \n 切行, 显示最新一行。
- *
- *   硬件: UART1 PB7=RX/PB6=TX (115200 8N1), OLED 软件 I2C PA10/PA11。
- *   注意: 接收端不接灰度传感器, sensor_feed_byte 在本模式下只做行缓冲。
  *===========================================================================*/
 int main(void)
 {
     SYSCFG_DL_init();
 
-    /* 使能 UART1 RX 中断 (收无线模块透传的字节) */
     DL_UART_enableInterrupt(PID_UART_INST, DL_UART_INTERRUPT_RX);
     NVIC_ClearPendingIRQ(PID_UART_INST_INT_IRQN);
     NVIC_EnableIRQ(PID_UART_INST_INT_IRQN);
 
-    /* OLED 初始化 + 开机画面 */
     oled_init();
-    delay_cycles(CPUCLK_FREQ / 10);          /* 100ms 等 OLED 稳定 */
+    delay_cycles(CPUCLK_FREQ / 10);
     oled_clear();
     oled_show_string(0, 0, "RX READY");
     oled_show_string(2, 0, "waiting...");
 
-    /* 主循环: 有新行就刷新 OLED 第 0 行 (覆盖式, 只显示最新) */
     while (1) {
         if (g_rx_line_ready) {
-            /* 把行内容拷到本地缓冲, 补足空格覆盖残影 (OLED 6x8 字体, 一行 21 字符) */
             char loc[RX_LINE_MAX];
             uint8_t i = 0;
             while (i < (RX_LINE_MAX - 1) && g_rx_line[i] != '\0') {
                 loc[i] = g_rx_line[i];
                 i++;
             }
-            while (i < 21) loc[i++] = ' ';   /* 用空格刷掉上一行残影 */
+            while (i < 21) loc[i++] = ' ';
             loc[i] = '\0';
-
             oled_show_string(0, 0, loc);
             oled_show_string(2, 0, "got:              ");
-
-            g_rx_line_ready = 0;             /* 清标志, 等下一行 */
+            g_rx_line_ready = 0;
         }
-        delay_cycles(CPUCLK_FREQ / 200);     /* 5ms 轮询节拍 */
+        delay_cycles(CPUCLK_FREQ / 200);
+    }
+}
+
+#elif OLED_TEST_MODE
+/*===========================================================================
+ * ★ OLED 纯点灯诊断模式 (OLED_TEST_MODE = 1)
+ *
+ *  只调 SYSCFG_DL_init() + oled_init()，不碰电机/ADC/编码器/UART/陀螺仪。
+ *  显示 4 行字 + 每秒闪烁一次（display on/off 切换）。
+ *
+ *  判断标准：
+ *    - 屏幕亮、闪烁         → OLED 硬件好。循迹版黑屏是主循环里外设/中断干扰，告诉我我查。
+ *    - 屏幕完全不亮         → 硬件问题（代码已和能亮的 mpu6050初步运动 分支完全一致）。
+ *      按下面顺序排查硬件：
+ *        ① VCC 改接 3.3V！现在接 5V 极可能就是元凶（SSD1306 逻辑是 3.3V）
+ *        ② 用万用表量 PA11(SCL)：3.3V 左右=程序在跑总线正常；0V=总线被拉死
+ *        ③ 检查 SDA/SCL/VCC/GND 四线有无松动、接反
+ *        ④ 屏可能已损坏（长期 5V），换块屏试
+ *===========================================================================*/
+int main(void)
+{
+    SYSCFG_DL_init();
+    oled_init();
+
+    oled_show_string(0, 0, "OLED OK");
+    oled_show_string(2, 0, "SDA=PA10");
+    oled_show_string(4, 0, "SCL=PA11");
+    oled_show_string(6, 0, "blink..");
+
+    uint8_t on = 1;
+    while (1) {
+        if (on) oled_display_on();    else oled_display_off();
+        on = !on;
+        delay_cycles(CPUCLK_FREQ);    /* 1s 切换一次，肉眼可见闪烁 */
     }
 }
 
 #elif ICM_TEST_MODE
 /*===========================================================================
- * ★ ICM-45686 独立测试模式
- *
- *   OLED 8 行显示 + UART 输出:
- *     0: === ICM45686 TEST ===
- *     1: W:xx SPI:xxx/100 T:xx
- *     2: GX:±xxxx  GY:±xxxx
- *     3: GZ:±xxxx  dps:±xx.x
- *     4: BZ:xxxx  BY:xxxx
- *     5: PP:x.x  MX:±xxxx
- *     6: MN:±xxxx  RMS:x.x
- *     7: STATUS:[=PASS==]
- *
- *   判定标准:
- *     WHO_AM_I ≠ 0xE9     → FAIL
- *     SPI 错误率 > 5/100  → FAIL
- *     静止噪声 P-P > 2.0  → FAIL
- *     温度异常             → FAIL
- *     全部通过              → PASS
+ * ★ ICM-45686 独立测试模式 (保持不变，完整保留)
  *===========================================================================*/
 
 int main(void)
 {
     SYSCFG_DL_init();
 
-    /* 使能 UART RX 中断 + 初始化 UART 发送 */
     DL_UART_enableInterrupt(PID_UART_INST, DL_UART_INTERRUPT_RX);
     NVIC_ClearPendingIRQ(PID_UART_INST_INT_IRQN);
     NVIC_EnableIRQ(PID_UART_INST_INT_IRQN);
     uart_pid_init();
 
-    /* OLED 初始化 */
     oled_init();
-    delay_cycles(CPUCLK_FREQ / 10);   /* 100ms 等 OLED 稳定 */
+    delay_cycles(CPUCLK_FREQ / 10);
 
-    /*=== ICM 诊断 ===*/
     oled_clear();
     oled_show_string(0, 0, "ICM INIT...        ");
     uart_putstr("\r\n=== ICM45686 TEST ===\r\n");
 
     bool icm_ok = icm45686_init();
+    uint8_t who = icm45686_get_last_whoami();
 
-    /* ★ AFTER INIT: 看配置是否生效 */
+    /*=== OLED 永久显示 ICM 通信诊断结果 ===
+     * WHO=E9 → 通信完美   WHO=FF → MISO 悬空(线没接)   WHO=00 → MISO 拉低(短路)
+     * WHO=其他 → 通信位错误(SCK 接触不良/线太长) */
+    oled_clear();
     {
-        char rd[22];
-        uint8_t regs[] = {0x72, 0x10, 0x1C, 0x1B, 0x0A,0x0B, 0x0C,0x0D};
-        const char *names[] = {"WHO","PWR","G_CFG","A_CFG","GZ_H","GZ_L","T_H","T_L"};
-
-        uart_putstr("--- AFTER INIT ---\r\n");
-        oled_clear();
-        oled_show_string(0, 0, "AFTER INIT:        ");
-        for (uint8_t ri = 0; ri < 8; ri++) {
-            uint8_t v = icm45686_read_reg(regs[ri]);
-            uint8_t n = 0;
-            rd[n++] = names[ri][0]; rd[n++] = names[ri][1];
-            if (names[ri][2]) rd[n++] = names[ri][2];
-            if (names[ri][3]) rd[n++] = names[ri][3];
-            if (names[ri][4]) rd[n++] = names[ri][4];
-            rd[n++] = '=';
-            rd[n++] = "0123456789ABCDEF"[(v>>4)&0xF];
-            rd[n++] = "0123456789ABCDEF"[v&0xF];
-            while (n < 20) rd[n++] = ' ';
-            rd[n] = 0;
-            oled_show_string(ri, 0, rd);
-        }
-        delay_cycles(CPUCLK_FREQ * 2);
+        char l0[17] = "WHO:  ";
+        l0[6] = "0123456789ABCDEF"[(who >> 4) & 0x0F];
+        l0[7] = "0123456789ABCDEF"[who & 0x0F];
+        l0[8] = 0;
+        oled_show_string(0, 0, l0);
     }
+    oled_show_string(2, 0, icm_ok ? "COMM: OK  (E9)"   : "COMM: FAIL");
+    oled_show_string(4, 0, "expect E9");
+    oled_show_string(6, 0, "PB2-5:SPI  3V3:VCC");
 
-    /* 串口打印启动信息 */
+    uart_putstr("\r\n=== ICM45686 TEST ===\r\n");
     uart_putstr(icm_ok ? "INIT: OK\r\n" : "INIT: FAIL\r\n");
 
-    /* ★ 原始字节诊断 (ZDP 疯狂跳动排查): 连打 16 组 Z 轴高/低字节十六进制
-     *   判读:
-     *     · hi/lo 在 00/FF 乱跳        → SPI 通信问题 (时序/接线/CS)
-     *     · hi/lo 稳定但拼接值大数乱跳  → 量程仍错或未进 LN 模式
-     *     · 数值合理小幅波动            → 配置 OK, 是本底噪声 */
-    uart_putstr("RAW Z (hi lo) x16:\r\n");
-    {
-        char db[24];
-        for (uint8_t k = 0; k < 16; k++) {
-            uint8_t hi, lo;
-            (void)icm45686_diag_read_z(&hi, &lo);
-            uint8_t n = 0;
-            db[n++] = "0123456789ABCDEF"[(hi>>4)&0xF];
-            db[n++] = "0123456789ABCDEF"[hi&0xF];
-            db[n++] = ' ';
-            db[n++] = "0123456789ABCDEF"[(lo>>4)&0xF];
-            db[n++] = "0123456789ABCDEF"[lo&0xF];
-            db[n++] = ' ';
-            if ((k & 3) == 3) { db[n++] = '\r'; db[n++] = '\n'; }
-            uart_puts(db, n);
-            delay_cycles(CPUCLK_FREQ / 50);   /* 20ms 一组 */
-        }
-    }
-    uart_putstr("\r\n");
-
-    /* ★ 单字节读 vs burst 读 对比 (定位 lo=00 根因):
-     *   每组打印: hi S_lo B_lo
-     *     hi    = 高字节 (两种读法都拿, 应一致)
-     *     S_lo  = 两次独立单字节读的低字节 (各拉一次 CS, icm45686_diag_read_z)
-     *     B_lo  = burst 读的低字节 (CS 一直低, icm45686_read_regs)
-     *   判读:
-     *     S_lo 正常, B_lo=00      → burst 时序问题 (ICM45686 地址自增/驱动延迟)
-     *     两者都 00                → 寄存器地址错或芯片没在该地址放数据
-     *     两者都正常波动           → lo=00 是偶发现象, 别的原因 */
-    uart_putstr("hi S_lo B_lo (x8):\r\n");
-    {
-        char db[24];
-        for (uint8_t k = 0; k < 8; k++) {
-            uint8_t s_hi, s_lo;
-            (void)icm45686_diag_read_z(&s_hi, &s_lo);   /* 单字节读 */
-            uint8_t buf[2];
-            icm45686_read_regs(ICM_REG_GYRO_DATA_Z1_UI, buf, 2);  /* burst 读 */
-            uint8_t b_lo = buf[1];
-            uint8_t n = 0;
-            db[n++] = "0123456789ABCDEF"[(s_hi>>4)&0xF];
-            db[n++] = "0123456789ABCDEF"[s_hi&0xF];
-            db[n++] = ' ';
-            db[n++] = "0123456789ABCDEF"[(s_lo>>4)&0xF];
-            db[n++] = "0123456789ABCDEF"[s_lo&0xF];
-            db[n++] = ' ';
-            db[n++] = "0123456789ABCDEF"[(b_lo>>4)&0xF];
-            db[n++] = "0123456789ABCDEF"[b_lo&0xF];
-            db[n++] = ' ';
-            if ((k & 3) == 3) { db[n++] = '\r'; db[n++] = '\n'; }
-            uart_puts(db, n);
-            delay_cycles(CPUCLK_FREQ / 50);
-        }
-    }
-    uart_putstr("\r\n");
-
-    /* OLED 显示标题 */
-    oled_clear();
-    oled_show_string(0, 0, "=== ICM45686 TEST ===");
-    /* 串口概要 */
-    {
-        uint8_t who     = icm45686_get_last_whoami();
-        uint8_t spi_err = icm45686_spi_noise_test(100);
-        float   temp    = icm45686_read_temp_c();
-        char db[60]; uint8_t n = 0;
-        n += fmt_u8_hex(db + n, who);
-        db[n++] = ' '; db[n++] = 'E'; db[n++] = ':'; db[n++] = ' ';
-        n += fmt_u8_dec(db + n, spi_err);
-        db[n++] = '/'; db[n++] = '1'; db[n++] = '0'; db[n++] = '0';
-        db[n++] = ' '; db[n++] = 'T'; db[n++] = ':'; db[n++] = ' ';
-        n += fmt_fix1(db + n, (int16_t)(temp * 10.0f));
-        db[n++] = 'C'; db[n++] = '\r'; db[n++] = '\n';
-        uart_puts(db, n);
-    }
-
-    /*=== 统计变量 (精简显示后只保留 Z 轴 P-P 统计) ===*/
-    int16_t d_min  =  32000;
-    int16_t d_max  = -32000;
-    uint16_t tick  = 0;
-    uint16_t frame = 0;        /* 帧计数 */
-    uint16_t samples   = 0;
-    uint32_t hz_cnt = 0;       /* 1秒内 get_yaw 调用次数 (测实际节拍) */
-    uint32_t hz_last = 0;      /* 上一秒的 Hz 值 (供显示) */
-    uint16_t hz_tick = 0;      /* 1秒计时 (200 个 5ms 拍) */
-
-    uart_putstr("STATUS: RUNNING\r\n");
-
-    /* 上电前等小车静止 (内部已有零偏校准, 这里仅延时缓冲) */
-    delay_cycles(CPUCLK_FREQ / 10);
-
+    /* 通信通了：在 OLED 第 6 行显示实时角速度，转车能看到数值变化 = 彻底验证 */
     while (1) {
-        /*=== Z 轴: 过采样去偏 (icm45686_read_gyro_z 内部 4 次去极值平均 + 去偏)
-         *    静止时应稳定在 0 附近小幅抖动 ===*/
-        int16_t gz_ub = icm45686_read_gyro_z();
-
-        /*=== Yaw 积分 (每 5ms, 内含动态零偏跟踪 + 死区, 移植自 MPU6050)
-         *    静止时应钉在 0 附近不动 (走开才是配置/噪声问题) ===*/
-        int16_t yaw = icm45686_get_yaw();
-        hz_cnt++;   /* 节拍统计 */
-
-        /*=== 滑动统计峰峰值 (基于过采样后的 Z 值, 200ms 窗口) ===*/
-        if (gz_ub < d_min) d_min = gz_ub;
-        if (gz_ub > d_max) d_max = gz_ub;
-        samples++;
-
-        /*=== 每 ~200ms (=40拍×5ms) 刷新 OLED ===*/
-        tick++;
-        if (tick >= 40) {
-            tick = 0;
-            frame++;
-
-            int16_t pp_10 = (int16_t)((int32_t)(d_max - d_min) * 10 / 131);
-            int16_t dps_10 = (int16_t)((int32_t)gz_ub * 10 / 131);
-
-            /* ★ Row 0: 标题 + 帧号 */
-            {
-                char l0[18];
-                uint8_t n0 = 0;
-                l0[n0++] = 'I'; l0[n0++] = 'C'; l0[n0++] = 'M';
-                l0[n0++] = ' '; l0[n0++] = '#';
-                n0 += fmt_u16_dec(l0 + n0, frame);
-                while (n0 < 18) l0[n0++] = ' ';
-                l0[n0] = 0;
-                oled_show_string(0, 0, l0);
-            }
-
-            /* ★ Row 2: Z: (过采样去偏后 LSB, 静止应 ±20 内) */
-            {
-                char l[18];
-                uint8_t n = 0;
-                l[n++] = 'Z'; l[n++] = ':'; l[n++] = ' ';
-                n += fmt_i16(l + n, gz_ub);
-                while (n < 18) l[n++] = ' ';
-                l[n] = 0;
-                oled_show_string(2, 0, l);
-            }
-
-            /* ★ Row 3: D: (角速度 °/s, 1位小数 — 你要的"实际角度值") */
-            {
-                char l[18];
-                uint8_t n = 0;
-                l[n++] = 'D'; l[n++] = ':'; l[n++] = ' ';
-                n += fmt_fix1(l + n, dps_10);
-                while (n < 18) l[n++] = ' ';
-                l[n] = 0;
-                oled_show_string(3, 0, l);
-            }
-
-            /* ★ Row 4: P: (200ms 峰峰值 °/s, 1位小数 — 稳定性硬指标, 静止应 <0.5) */
-            {
-                char l[18];
-                uint8_t n = 0;
-                l[n++] = 'P'; l[n++] = ':'; l[n++] = ' ';
-                n += fmt_fix1(l + n, pp_10);
-                while (n < 18) l[n++] = ' ';
-                l[n] = 0;
-                oled_show_string(4, 0, l);
-            }
-
-            /* ★ Row 5: YAW: (积分角度, centidegree→°, 1位小数 — 静止应钉 0.0) */
-            {
-                char l[18];
-                uint8_t n = 0;
-                l[n++] = 'Y'; l[n++] = 'A'; l[n++] = 'W'; l[n++] = ':'; l[n++] = ' ';
-                /* yaw 单位 centidegree (1°=100), 显示成 °.° 需 /10 → 0.01° 精度太大,
-                 * 直接显示 yaw/100 整数° + 小数点 + (yaw%100)/10 一位小数 */
-                n += fmt_fix1(l + n, yaw / 10);
-                while (n < 18) l[n++] = ' ';
-                l[n] = 0;
-                oled_show_string(5, 0, l);
-            }
-
-            /* ★ Row 7: HZ: (实际节拍, 每5ms×200=1s 数 get_yaw 次数; 零飘排查用)
-             *    理论 200Hz。若远小于此, 积分系数 gz*50/13100 偏大 → 单向漂移 */
-            {
-                char l[18];
-                uint8_t n = 0;
-                l[n++] = 'H'; l[n++] = 'Z'; l[n++] = ':'; l[n++] = ' ';
-                n += fmt_u16_dec(l + n, (uint16_t)hz_last);
-                while (n < 18) l[n++] = ' ';
-                l[n] = 0;
-                oled_show_string(7, 0, l);
-            }
-
-            /* 重置统计窗口 */
-            d_min   = 32000;
-            d_max   = -32000;
-            samples = 0;
-
-            /*=== 对外串口演示: 每 200ms 通过 UART1 (PB6=TX) 发送 "123456" ===
-             *   外部设备 (USB-TTL + 上位机, 或另一片接 OLED 的 MCU) 收到后
-             *   即可显示 "123456"。借鉴 chhol_stm32 对外串口思路。 */
-            uart_send_oled_demo();
+        if (icm_ok) {
+            int16_t gz = icm45686_read_gyro_z();   /* 去零偏后的 LSB */
+            char l6[17] = "GZ:        ";
+            /* 显示十进制 gz（约 -32768~32767，静止应近 0）*/
+            int16_t v = gz;
+            char tmp[8];
+            uint8_t tn = 0;
+            bool neg = v < 0;
+            if (neg) v = -v;
+            if (v == 0) tmp[tn++] = '0';
+            while (v > 0 && tn < 7) { tmp[tn++] = '0' + (v % 10); v /= 10; }
+            uint8_t n = 4;
+            if (neg) l6[n++] = '-';
+            while (tn > 0 && n < 16) l6[n++] = tmp[--tn];
+            while (n < 16) l6[n++] = ' ';
+            l6[n] = 0;
+            oled_show_string(6, 0, l6);
         }
-
-        /*=== 1秒节拍统计 (200 个 5ms) ===*/
-        hz_tick++;
-        if (hz_tick >= 200) {
-            hz_tick = 0;
-            hz_last = hz_cnt;   /* 上一秒的调用次数 = 实际 Hz */
-            hz_cnt = 0;
-        }
-
-        /*=== 5ms 延时 ===*/
-        delay_cycles(CPUCLK_FREQ / 200);
+        delay_cycles(CPUCLK_FREQ / 10);   /* 100ms 刷一次 */
     }
 }
 
 #else /* ICM_TEST_MODE == 0 — 正常循迹模式 */
 
 /*===========================================================================
+ * 全局诊断变量 (非 static，方便调试器直接查看)
+ *===========================================================================*/
+int32_t gMotor1TotalPulses = 0;   /* 电机1（右）累计脉冲 */
+int32_t gMotor2TotalPulses = 0;   /* 电机2（左）累计脉冲 */
+uint32_t gVmMilliVolts = 0;       /* 最近一次 VM 电压 (mV) */
+float gLastPositionIndex = 0.0f;  /* 最近一次线位置 (换算到 -5.5~+5.5) */
+bool gLastPositionValid = false;  /* 灰度数据是否有效 */
+bool gSystemRunning = false;      /* S2 紧急停车用：true=跑，false=停 */
+
+/*===========================================================================
+ * 辅助: 一行 OLED 状态提示（固定 16 字符，左对齐补空格）
+ * 用于上电分阶段诊断——任何后续初始化卡死，也能从 OLED 看到停在哪一步。
+ *===========================================================================*/
+static void oled_status(uint8_t page, const char *msg)
+{
+    char line[17];
+    uint8_t i = 0;
+    while (i < 16 && msg[i]) { line[i] = msg[i]; i++; }
+    while (i < 16) line[i++] = ' ';
+    line[i] = 0;
+    oled_show_string(page, 0, line);
+}
+
+/*===========================================================================
+ * 辅助: sensor_calc_position 返回 int16_t (0.01°单位), 换算到 float 位置
+ * weight_i = i - 5.5 → position = sum*50, 所以 posIndex = position / 550.0f * 5.5f
+ * 简化: posIndex = (float)position * (5.5f / 550.0f) = (float)position / 100.0f
+ *===========================================================================*/
+static float sensorPositionToIndex(int16_t position)
+{
+    return (float)position / 100.0f;
+}
+
+/*===========================================================================
  * 主函数
  *===========================================================================*/
 int main(void)
 {
+    /*═══════════════════════════════════════════════════════════════
+     * 阶段 0: 硬件初始化
+     *   ★ OLED 最先点亮——后续任何初始化卡死都能看到停在哪一步，
+     *     用来二分定位"OLED 黑屏"是代码问题还是硬件/接线问题。
+     *═══════════════════════════════════════════════════════════════*/
     SYSCFG_DL_init();
-    motor_start();
+    oled_init();                       /* 第一时间点亮 OLED */
+    oled_status(0, "BOOT");
+
+    /*--- 电机/舵机/编码器/开关/电压 ---*/
+    Motor_init();
+    Steering_init();
+    Encoder_init();
+    StartSwitch_init();
+    VmSense_init();
+    oled_status(0, "INIT PERIPH");
+
+    /*--- 灰度传感器 ---*/
     sensor_init();
-#if 0
-    /* ★ 编码器中断已禁用 — 故障定位:
-     *   现象: 电机一转串口打印就停 (上电自检阶段电机不转时串口正常)。
-     *   原因: MG513 编码器 330PPR, 高速转动 + PWM 噪声会在 PB18/PB21
-     *         产生极高频率中断, GROUP2_IRQHandler 抢占主循环, 导致
-     *         串口发送被饿死甚至触发 HardFault。
-     *   当前编码器未接入控制环 (line_track.c 只用位置PD), 禁用对循迹零影响。
-     *   确诊后如需重新启用, 将 #if 0 改回 #if 1。 */
-    encoder_interrupt_init();
-#endif
 
-    /* 使能 UART RX 中断 (传感器)
-     * ★ 只使能 RX, 其它中断源 (TX/RT/错误) 在 ISR 中兜底清除 */
-    DL_UART_enableInterrupt(PID_UART_INST, DL_UART_INTERRUPT_RX);
-    NVIC_ClearPendingIRQ(PID_UART_INST_INT_IRQN);
-    NVIC_EnableIRQ(PID_UART_INST_INT_IRQN);
+    /* ★ UART RX 中断【暂不使能】——延后到所有外设初始化完成后再开。
+     * 根因：传感器模块上电瞬间会在 TX 线上发垃圾/拉电平，若此时 UART
+     * 中断已开，会触发 Overrun 等错误把 UART 锁死，导致 RX 拔着时永远
+     * 收不到数据（RX 拔掉则垃圾进不来、初始化干净）。延后使能 + 清错误
+     * 标志，让上电垃圾被丢弃，UART 干净就绪后再接收。 */
 
-    /* OLED 初始化 */
-    oled_init();
-
-    /* ICM45686 初始化 + WHO_AM_I 自检 (内部 ~1s 零偏校准, 小车须静止) */
+    /*--- ICM45686 初始化 + WHO_AM_I 自检 (小车须静止) ---*/
+    oled_status(0, "INIT ICM...");
     bool icm_ok = icm45686_init();
 
-    /* 循迹控制器初始化 */
+    /*--- 循迹控制器 ---*/
     line_track_init();
 
-    /* OLED 仪表盘静态布局 + ICM 自检状态 */
+    /*═══════════════════════════════════════════════════════════════
+     * 阶段 0.5: ICM 自检结果上屏
+     *═══════════════════════════════════════════════════════════════*/
     if (icm_ok) {
-        /* 显示 SPI 通信质量: 连续100次读 WHO_AM_I 的错误数 (0=完美) */
         extern uint8_t g_spi_err_count;
-        char line0[18] = "ICM ERR   /100    ";   /* 17字符+\0 */
+        char line0[18] = "ICM ERR   /100    ";
         line0[7]  = '0' + (g_spi_err_count / 10) % 10;
         line0[8]  = '0' + g_spi_err_count % 10;
         if (g_spi_err_count < 10) line0[7] = ' ';
         oled_show_string(0, 0, line0);
     } else {
-        /* 失败时把读到的 WHO_AM_I 值显示出来, 便于诊断 (00=MISO全低, FF=MISO全高) */
         uint8_t who = icm45686_get_last_whoami();
         char line0[17] = "ICM FAIL WHO:    ";
         line0[13] = "0123456789ABCDEF"[(who >> 4) & 0x0F];
@@ -431,62 +309,18 @@ int main(void)
 
     /*═══════════════════════════════════════════════════════════════
      * 阶段 1: 上电自检 (2s)
-     *   每 500ms: S,blackcnt,[12bit],pos,encL,encR
      *═══════════════════════════════════════════════════════════════*/
     uart_putstr("SELFCHECK START\r\n");
-
-    /* ★ ICM 诊断: 自检阶段连打 20 组, 抓"跳动"根因
-     *   格式: D: hi lo | BE=xxxx (dps) | LE=xxxx (dps)
-     *   - hi/lo: 0x0A/0x0B 各自单字节读的十六进制
-     *   - BE: (hi<<8|lo) 大端拼, LE: (lo<<8|hi) 小端拼
-     *   - dps: /131 换算 (±250dps 量程)
-     *   判读:
-     *     · hi/lo 都在 00/FF 附近抖 → 量程没配好或数据寄存器没就绪
-     *     · BE 乱跳 LE 稳定 (或反之) → 字节序反了
-     *     · BE/LE 都稳定但很大 → FS_SEL 配错 (实际不是 ±250dps)
-     *     · 数值偶尔蹦尖刺 → 撕裂 (单字节读问题, burst 读应消除) */
-    {
-        char db[48];
-        uart_putstr("D:hi lo|BE=xxxx|LE=xxxx\r\n");
-        for (uint8_t k = 0; k < 20; k++) {
-            uint8_t hi, lo;
-            int16_t raw_be = icm45686_diag_read_z(&hi, &lo);   /* burst 读 */
-            int16_t raw_le = (int16_t)(((uint16_t)lo << 8) | hi); /* 小端拼 */
-            uint8_t n = 0;
-            db[n++]='D'; db[n++]=':';
-            db[n++]="0123456789ABCDEF"[(hi>>4)&0xF];
-            db[n++]="0123456789ABCDEF"[hi&0xF];
-            db[n++]=' ';
-            db[n++]="0123456789ABCDEF"[(lo>>4)&0xF];
-            db[n++]="0123456789ABCDEF"[lo&0xF];
-            db[n++]=' '; db[n++]='B'; db[n++]='E'; db[n++]='=';
-            uint16_t ub = (uint16_t)raw_be;
-            db[n++]="0123456789ABCDEF"[(ub>>12)&0xF];
-            db[n++]="0123456789ABCDEF"[(ub>>8)&0xF];
-            db[n++]="0123456789ABCDEF"[(ub>>4)&0xF];
-            db[n++]="0123456789ABCDEF"[ub&0xF];
-            db[n++]=' '; db[n++]='L'; db[n++]='E'; db[n++]='=';
-            uint16_t ul = (uint16_t)raw_le;
-            db[n++]="0123456789ABCDEF"[(ul>>12)&0xF];
-            db[n++]="0123456789ABCDEF"[(ul>>8)&0xF];
-            db[n++]="0123456789ABCDEF"[(ul>>4)&0xF];
-            db[n++]="0123456789ABCDEF"[ul&0xF];
-            db[n++]='\r'; db[n++]='\n';
-            uart_puts(db, n);
-            delay_cycles(CPUCLK_FREQ / 20);   /* 50ms 一组, 20 组共 1s */
-        }
-    }
-    uart_putstr("DIAG DONE\r\n");
 
     uint16_t wait_ms = 0;
     uint16_t selfchk = 0;
 
     while (wait_ms < POWERON_DELAY_MS) {
-        delay_cycles(CPUCLK_FREQ / 200);   /* 5ms */
+        delay_cycles(CPUCLK_FREQ / 200);
         wait_ms += 5;
         selfchk++;
 
-        if (selfchk >= 100) {
+        if (selfchk >= SELFCHECK_TICKS) {
             selfchk = 0;
             uart_pid_send_selfcheck();
         }
@@ -496,81 +330,225 @@ int main(void)
     uart_putstr("TRACK\r\n");
 
     /*═══════════════════════════════════════════════════════════════
-     * 阶段 2: 循迹运行
-     *   每 200ms: OLED 显示 + 紧凑遥测帧 (详见 uart_pid_send_telemetry)
+     * ★ 在此使能 UART RX 中断（所有外设已初始化 + 2s 自检已过，
+     *   传感器模块早已上电稳定）。
+     *   冲洗 UART：丢弃上电瞬间传感器发的垃圾数据、清掉所有错误标志
+     *   （Overrun/Framing/Parity）和挂起的中断，确保 UART 干净就绪后再
+     *   开 RX 中断接收正式数据。这是解决"RX 不拔就收不到数据"的关键。
      *═══════════════════════════════════════════════════════════════*/
-    uint16_t tick = 0;
-    int16_t  yaw = 0;
-    int16_t  gyr_filt = 0;                 /* 卡尔曼滤波后的角速度 (LSB) */
+    while (!DL_UART_isRXFIFOEmpty(PID_UART_INST)) {
+        (void)DL_UART_receiveData(PID_UART_INST);   /* 排空 RX FIFO 里的上电垃圾 */
+    }
+    DL_UART_clearInterruptStatus(PID_UART_INST,
+        DL_UART_INTERRUPT_RX | DL_UART_INTERRUPT_RX_TIMEOUT_ERROR |
+        DL_UART_INTERRUPT_OVERRUN_ERROR | DL_UART_INTERRUPT_FRAMING_ERROR |
+        DL_UART_INTERRUPT_PARITY_ERROR | DL_UART_INTERRUPT_BREAK_ERROR);
+    NVIC_ClearPendingIRQ(PID_UART_INST_INT_IRQN);
+    DL_UART_enableInterrupt(PID_UART_INST,
+        DL_UART_INTERRUPT_RX | DL_UART_INTERRUPT_RX_TIMEOUT_ERROR |
+        DL_UART_INTERRUPT_OVERRUN_ERROR);
+    NVIC_EnableIRQ(PID_UART_INST_INT_IRQN);
+    uart_putstr("UART RX ENABLED\r\n");
 
-    /* ★ 诊断统计: 滑动记录 raw 的最大/最小值 (每拍更新, 1秒重置一次) */
+    /*═══════════════════════════════════════════════════════════════
+     * 阶段 2: 循迹运行 — 上电自检结束后自动开始
+     *   S2 仍可用：运行中按 S2 紧急停车，再按恢复。
+     *═══════════════════════════════════════════════════════════════*/
+    gSystemRunning = true;             /* ★ 上电自动跑（无需按 S2） */
+    uint16_t tick = 0;
+    uint16_t vmSenseTicks = 0;
+    int16_t  yaw = 0;
+    int16_t  gyr_filt = 0;
+
+    /* 诊断统计: 滑动记录 ICM raw 的最大/最小值 */
     int16_t d_min = 32000;
     int16_t d_max = -32000;
     uint16_t stat_tick = 0;
 
-    /* 自适应卡尔曼滤波陀螺 Z 轴角速度 (每 5ms 节拍)
-     *   q=过程噪声; r_min=转动时(弱滤波跟手); r_max=静止时(强滤波压噪)
-     *   r 随新息 |z-x| 自动在 [r_min,r_max] 间调节: 静止强滤、转动弱滤, 一套参数兼顾。
-     *   静止还抖→调大 r_max; 转动滞后→调小 r_min */
+    /* 自适应卡尔曼滤波陀螺 Z 轴角速度 */
     kf1_t kf_gyro;
     kalman1_init_adaptive(&kf_gyro, 0.5f, 0.5f, 20.0f);
 
     while (1) {
-        /*=== 循迹控制 ===*/
-        line_track_run();
+        /*=== S2 启停开关（运行中紧急停车 / 恢复）===*/
+        if (StartSwitch_consumeToggleEvent()) {
+            gSystemRunning = !gSystemRunning;
+            if (!gSystemRunning) {
+                Steering_holdCenter();
+                line_track_stop();
+                oled_status(0, "STOPPED  S2:GO");
+            } else {
+                oled_status(0, "RUN");
+            }
+        }
 
-        /*=== ICM Yaw 累加 (每 5ms, 与驱动内部 dt 假设一致) ===*/
+        /*=== 读编码器增量 ===*/
+        int32_t motor1Delta = Encoder_getMotor1DeltaAndClear();
+        int32_t motor2Delta = Encoder_getMotor2DeltaAndClear();
+        gMotor1TotalPulses += motor1Delta;
+        gMotor2TotalPulses += motor2Delta;
+        g_enc_left_count  += motor2Delta;
+        g_enc_right_count += motor1Delta;
+
+        /*=== VM 电压采样 (每 0.5s) ===*/
+        vmSenseTicks++;
+        if (vmSenseTicks >= VM_SENSE_PERIOD_TICKS) {
+            vmSenseTicks = 0;
+            gVmMilliVolts = VmSense_getVoltageMilliVolts();
+        }
+
+        /*=== 停止状态：只推进舵机，不跑控制逻辑 ===*/
+        if (!gSystemRunning) {
+            Steering_tick();
+            delay_cycles(CONTROL_LOOP_DELAY_CYCLES);
+            continue;
+        }
+
+        /*=== 读灰度传感器位置 ===
+         * sensor_calc_position() 返回 int16_t position (范围约 -550~+550)
+         * 转为 float positionIndex (范围约 -5.5~+5.5) */
+        int16_t position = sensor_calc_position();
+
+        /*=== 舵机 + 后轮差速协同（按探头分区）===
+         *   左外侧3路(0/1/2) → 舵机打满左 + 后轮强左转
+         *   右外侧3路(9/10/11) → 舵机打满右 + 后轮强右转
+         *   中间/过渡区(3~8) → 舵机线性 + line_track 正常 PD 差速
+         *   全白丢线 → 保持上次输出（line_track 内部已兜底用上次位置）*/
+        bool left_outer  = sensor_get_raw(0) || sensor_get_raw(1) || sensor_get_raw(2);
+        bool right_outer = sensor_get_raw(9) || sensor_get_raw(10) || sensor_get_raw(11);
+
+        if (left_outer && right_outer) {
+            /* 两侧外侧同时触发（十字/T 字/全黑）→ 当作直行，回中 */
+            Steering_holdCenter();
+            line_track_run();
+        } else if (left_outer) {
+            /* 黑线在车左外侧 → 舵机打满左 + 后轮强左转差速 */
+            Steering_setAngle(-1.0f);
+            Motor_setSpeed(INNER_WHEEL_PCT, OUTER_WHEEL_PCT);  /* 左轮慢/右轮快 = 左转 */
+            g_telem_left  = INNER_WHEEL_PCT;
+            g_telem_right = OUTER_WHEEL_PCT;
+        } else if (right_outer) {
+            /* 黑线在车右外侧 → 舵机打满右 + 后轮强右转差速 */
+            Steering_setAngle(1.0f);
+            Motor_setSpeed(OUTER_WHEEL_PCT, INNER_WHEEL_PCT);  /* 左轮快/右轮慢 = 右转 */
+            g_telem_left  = OUTER_WHEEL_PCT;
+            g_telem_right = INNER_WHEEL_PCT;
+        } else if (!sensor_is_lost()) {
+            /* 中间区/过渡区：舵机按位置线性 + line_track 正常 PD 差速 */
+            float positionIndex = sensorPositionToIndex(position);
+            gLastPositionIndex = positionIndex;
+            gLastPositionValid = true;
+
+            float absPosition = (positionIndex < 0.0f) ? -positionIndex : positionIndex;
+            if (absPosition <= GRAYSCALE_MIDDLE_ZONE_MAX_ABS_POSITION) {
+                Steering_holdCenter();
+            } else {
+                float t = (absPosition - GRAYSCALE_MIDDLE_ZONE_MAX_ABS_POSITION)
+                    / (GRAYSCALE_MAX_ABS_POSITION - GRAYSCALE_MIDDLE_ZONE_MAX_ABS_POSITION);
+                if (t < 0.0f) t = 0.0f;
+                if (t > 1.0f) t = 1.0f;
+                float steerRatio = (positionIndex < 0.0f) ? -t : t;
+                Steering_setAngle(steerRatio);
+            }
+            line_track_run();
+        } else {
+            gLastPositionValid = false;
+            line_track_run();   /* 丢线兜底，沿用上次位置 */
+        }
+
+        /*=== ICM Yaw 累加 ===*/
         yaw = icm45686_get_yaw();
 
-        /*=== 陀螺角速度卡尔曼滤波 (每 5ms) ===*/
-        gyr_filt = (int16_t)kalman1_update_adaptive(&kf_gyro, (float)icm45686_read_gyro_z());
+        /*=== 陀螺角速度卡尔曼滤波 ===*/
+        gyr_filt = (int16_t)kalman1_update_adaptive(&kf_gyro,
+            (float)icm45686_read_gyro_z());
 
-        /*=== 每拍: 采 raw 并更新滑动 min/max (用去偏后的值) ===*/
-        uint8_t hi, lo;
-        int16_t be = icm45686_diag_read_z(&hi, &lo);   /* 原始 raw */
-        int16_t gz = be - icm45686_diag_get_bias();     /* 去偏后 (驱动实际用的) */
-        if (gz < d_min) d_min = gz;
-        if (gz > d_max) d_max = gz;
+        /*=== 滑动统计 ICM raw min/max ===*/
+        {
+            uint8_t hi, lo;
+            int16_t be = icm45686_diag_read_z(&hi, &lo);
+            int16_t gz = be - icm45686_diag_get_bias();
+            if (gz < d_min) d_min = gz;
+            if (gz > d_max) d_max = gz;
+        }
 
-        /*=== 每 1秒 (200拍): 显示统计 ===*/
+        /*=== 舵机平滑步进 ===*/
+        Steering_tick();
+
+        /*=== OLED + 遥测 (每 200ms) ===*/
         tick++;
-        stat_tick++;
-        if (stat_tick >= 200) {     /* 200×5ms = 1s */
-            stat_tick = 0;
+        if (tick >= OLED_TELEM_TICKS) {
+            tick = 0;
+            uart_pid_send_telemetry();
 
-            /* 第0行: 配置回读 + bias 值 */
-            uint8_t cf = icm45686_read_reg_pub(ICM_REG_GYRO_CONFIG0);
-            int16_t bias = icm45686_diag_get_bias();
-            g_ob[0]='C'; g_ob[1]='F'; g_ob[2]='=';
-            g_ob[3]="0123456789ABCDEF"[(cf>>4)&0xF];
-            g_ob[4]="0123456789ABCDEF"[cf&0xF];
-            g_ob[5]=' '; g_ob[6]='B'; g_ob[7]=':';
-            fmt_i16(g_ob + 8, bias); g_ob[12]=0;
+            /* OLED 第0行: 左右轮速度% + 位置
+             *   L:+045 R:+045 P:+0550
+             *   速度即 Motor_setSpeed 的百分比目标值，位置是灰度加权(±550) */
+            g_ob[0]='L'; g_ob[1]=':';
+            fmt_i16(g_ob + 2, g_telem_left);   g_ob[7]=' ';
+            g_ob[8]='R'; g_ob[9]=':';
+            fmt_i16(g_ob + 10, g_telem_right); g_ob[15]=' ';
+            g_ob[16]='P'; g_ob[17]=':';
+            fmt_i16(g_ob + 18, g_telem_pos);   g_ob[23]=0;
             oled_show_string(0, 0, g_ob);
 
-            /* 第2行: 去偏后 raw 最小值 (GZmin, ±250dps下应 ±50) */
-            g_ob[0]='n'; g_ob[1]=':'; g_ob[2]=' ';
-            fmt_i16(g_ob + 3, d_min); g_ob[7]=' '; g_ob[8]=' '; g_ob[9]=' '; g_ob[10]=0;
+            /* OLED 第2行: 12路灰度传感器实时黑白条
+             *   S:[###..####..]
+             *   # = 检测到黑线，. = 白。探头0(左)~11(右) 从左到右排列
+             *   一眼看出黑线在车的哪个位置、压了几路 */
+            g_ob[0]='S'; g_ob[1]=':'; g_ob[2]='[';
+            for (uint8_t i = 0; i < 12; i++) {
+                g_ob[3 + i] = sensor_get_raw(i) ? '#' : '.';
+            }
+            g_ob[15]=']'; g_ob[16]=' '; g_ob[17]='n';
+            g_ob[18]=':';
+            g_ob[19] = '0' + (sensor_get_black_count() / 10) % 10;
+            g_ob[20] = '0' + sensor_get_black_count() % 10;
+            g_ob[21]=0;
             oled_show_string(2, 0, g_ob);
 
-            /* 第4行: 去偏后 raw 最大值 */
-            g_ob[0]='x'; g_ob[1]=':'; g_ob[2]=' ';
-            fmt_i16(g_ob + 3, d_max); g_ob[7]=' '; g_ob[8]=' '; g_ob[9]=' '; g_ob[10]=0;
+            /* OLED 第4行: ★ 传感器诊断计数（排查全白问题，修好后换回编码器）
+             *   B:字节总数 F:成功帧 X:失败帧 L:最近字节(十六进制)
+             *   B=0 → 中断没触发（接线/波特率）；B涨F=0 → 收到但解析失败 */
+            extern volatile uint32_t g_rx_byte_total;
+            extern volatile uint32_t g_rx_frame_ok;
+            extern volatile uint32_t g_rx_frame_fail;
+            extern volatile uint8_t  g_rx_last_byte;
+            g_ob[0]='B'; g_ob[1]=':';
+            fmt_i32(g_ob + 2, (int32_t)g_rx_byte_total);   g_ob[8]=' ';
+            g_ob[9]='F'; g_ob[10]=':';
+            fmt_i32(g_ob + 11, (int32_t)g_rx_frame_ok);    g_ob[17]=' ';
+            g_ob[18]='L'; g_ob[19]=':';
+            g_ob[20]="0123456789ABCDEF"[(g_rx_last_byte>>4)&0xF];
+            g_ob[21]="0123456789ABCDEF"[g_rx_last_byte&0xF];
+            g_ob[22]=0;
             oled_show_string(4, 0, g_ob);
 
-            /* 第6行: 去偏后峰峰值 °/s (应 <1°/s) */
-            int16_t pp = (int16_t)(d_max - d_min);
-            g_ob[0]='P'; g_ob[1]='P'; g_ob[2]=':';
-            fmt_fix1(g_ob + 3, (int16_t)((int32_t)pp * 10 / 131));
-            g_ob[9]=' '; g_ob[10]=0;
+            /* OLED 第6行: 陀螺 DPS + VM 电压 */
+            g_ob[0]='G'; g_ob[1]=':';
+            fmt_fix1(g_ob + 2, (int16_t)((int32_t)icm45686_read_gyro_z() * 10 / 131));
+            g_ob[8]=' '; g_ob[9]='V'; g_ob[10]=':';
+            {
+                uint32_t v = gVmMilliVolts / 100;
+                g_ob[11] = '0' + (v / 100) % 10;
+                g_ob[12] = '0' + (v / 10) % 10;
+                g_ob[13] = '.';
+                g_ob[14] = '0' + (v % 10);
+                g_ob[15] = 'V'; g_ob[16] = ' '; g_ob[17] = 0;
+            }
             oled_show_string(6, 0, g_ob);
+        }
 
+        /*=== ICM 统计 (每 1s) ===*/
+        stat_tick++;
+        if (stat_tick >= STAT_DISPLAY_TICKS) {
+            stat_tick = 0;
             d_min = 32000;
             d_max = -32000;
         }
 
         /*=== 5ms 延时 ===*/
-        delay_cycles(CPUCLK_FREQ / 200);
+        delay_cycles(CONTROL_LOOP_DELAY_CYCLES);
     }
 }
 

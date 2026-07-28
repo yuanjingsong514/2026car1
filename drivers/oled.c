@@ -1,76 +1,83 @@
 /**
  * @file    oled.c
- * @brief   SSD1306 OLED 软件 I2C (bit-banging, 不占硬件 I2C)
+ * @brief   SSD1306 OLED 硬件 I2C 驱动 (SysConfig 实例 I2C_0: SDA=PA10, SCL=PA11, 400kHz)
+ *
+ *   外设初始化由 SYSCFG_DL_init() 调用的 SYSCFG_DL_I2C_0_init() 完成
+ *   (I2C0 控制器 + PA10/PA11 复用 + 内部上拉)。本驱动只负责 SSD1306 的
+ *   命令/数据收发，不触碰 GPIO/IOMUX。
+ *
+ *   I2C TX FIFO 最大 8 字节，故每个 I2C 事务控制在 ≤8 字节：
+ *     - 命令：[0x00, cmd]   (2 字节，0x00=纯命令控制字节)
+ *     - 数据：[0x40, d...]  (≤7 字节数据，0x40=连续数据控制字节)
  */
 
 #include "oled.h"
 
-/*=== 软件 I2C GPIO 操作 ===*/
-static inline void sda_l(void) {
-    DL_GPIO_enableOutput(OLED_SDA_PORT, OLED_SDA_PIN);
-    DL_GPIO_clearPins(OLED_SDA_PORT, OLED_SDA_PIN);
-}
-static inline void sda_h(void) {
-    DL_GPIO_disableOutput(OLED_SDA_PORT, OLED_SDA_PIN);
-}
-static inline void scl_l(void) {
-    DL_GPIO_enableOutput(OLED_SCL_PORT, OLED_SCL_PIN);
-    DL_GPIO_clearPins(OLED_SCL_PORT, OLED_SCL_PIN);
-}
-static inline void scl_h(void) {
-    DL_GPIO_disableOutput(OLED_SCL_PORT, OLED_SCL_PIN);
-}
-static inline uint8_t sda_r(void) {
-    return DL_GPIO_readPins(OLED_SDA_PORT, OLED_SDA_PIN) ? 1 : 0;
-}
-static void dly(void) { delay_cycles(40); }
+/*=== I2C 事务超时 (防止总线挂死卡死整个循迹主循环) ===*/
+#define OLED_I2C_TIMEOUT    (CPUCLK_FREQ)   /* 约 1s 上限 */
 
-/*=== 软件 I2C 函数 (OLED 独占) ===*/
-void i2c_sw_start(void) {
-    sda_h(); scl_h(); dly(); sda_l(); dly(); scl_l();
-}
-void i2c_sw_stop(void) {
-    sda_l(); scl_h(); dly(); sda_h(); dly();
-}
-uint8_t i2c_sw_write(uint8_t data) {
-    for (uint8_t i = 0; i < 8; i++) {
-        if (data & 0x80) sda_h(); else sda_l();
-        dly(); scl_h(); dly(); scl_l(); data <<= 1;
+/*=== 基础 I2C 写：向 OLED 发一个完整事务 (START+ADDR+W+payload+STOP) ===
+ * payload 长度必须 ≤7（加 1 字节地址 + ... 实际 TX FIFO 限 8 字节，
+ *   这里 addr+payload 共 ≤8）。返回 false 表示超时/错误。*/
+static bool oled_i2c_write(const uint8_t *payload, uint8_t len)
+{
+    uint32_t to = OLED_I2C_TIMEOUT;
+
+    /* 等总线空闲 */
+    while (!(DL_I2C_getControllerStatus(I2C_0_INST) & DL_I2C_CONTROLLER_STATUS_IDLE)) {
+        if (--to == 0) return false;
     }
-    sda_h(); dly(); scl_h(); dly();
-    uint8_t ack = sda_r(); scl_l(); dly();
-    return ack;
-}
-uint8_t i2c_sw_read(uint8_t ack) {
-    uint8_t data = 0;
-    sda_h();
-    for (uint8_t i = 0; i < 8; i++) {
-        dly(); scl_h(); dly();
-        data = (data << 1) | sda_r();
-        scl_l();
+
+    /* 填 TX FIFO：地址 | payload (FIFO 8 字节够用) */
+    DL_I2C_fillControllerTXFIFO(I2C_0_INST, payload, len);
+
+    /* 启动传输：自动产生 START + ADDR + 数据 + STOP */
+    DL_I2C_startControllerTransfer(I2C_0_INST, OLED_ADDR,
+        DL_I2C_CONTROLLER_DIRECTION_TX, len);
+
+    /* 等传输完成 */
+    to = OLED_I2C_TIMEOUT;
+    while (DL_I2C_getControllerStatus(I2C_0_INST) & DL_I2C_CONTROLLER_STATUS_BUSY) {
+        if (--to == 0) return false;
     }
-    if (ack) sda_l(); else sda_h();  /* ACK / NACK */
-    dly(); scl_h(); dly(); scl_l();
-    sda_h();
-    return data;
+
+    /* 错误 (NACK/仲裁失败) → 返回失败，让上层决定是否重试 */
+    if (DL_I2C_getControllerStatus(I2C_0_INST) & DL_I2C_CONTROLLER_STATUS_ERROR) {
+        return false;
+    }
+    return true;
 }
 
-/*=== OLED 写 ===*/
-static void oled_cmd(uint8_t c) {
-    i2c_sw_start(); i2c_sw_write(OLED_ADDR << 1); i2c_sw_write(0x00); i2c_sw_write(c); i2c_sw_stop();
+/*=== OLED 写命令 ===*/
+static void oled_cmd(uint8_t c)
+{
+    uint8_t buf[2] = {0x00, c};   /* 0x00 = Co=0, D/C#=0 → 后跟命令 */
+    oled_i2c_write(buf, 2);
 }
-static void oled_data(const uint8_t *d, uint8_t n) {
-    i2c_sw_start(); i2c_sw_write(OLED_ADDR << 1); i2c_sw_write(0x40);
-    for (uint8_t i = 0; i < n; i++) i2c_sw_write(d[i]);
-    i2c_sw_stop();
+
+/*=== OLED 写一串数据 (点阵)，按 7 字节分包以适配 TX FIFO ===*/
+static void oled_data(const uint8_t *d, uint8_t n)
+{
+    uint8_t buf[8];
+    while (n > 0) {
+        uint8_t chunk = (n > 7) ? 7 : n;
+        buf[0] = 0x40;             /* 0x40 = Co=0, D/C#=1 → 后跟数据 */
+        for (uint8_t i = 0; i < chunk; i++) buf[1 + i] = d[i];
+        oled_i2c_write(buf, chunk + 1);
+        d   += chunk;
+        n   -= chunk;
+    }
 }
-static void oled_pos(uint8_t p, uint8_t c) {
+
+/*=== 设置显示位置：page (0~7) + 列 (0~127) ===*/
+static void oled_pos(uint8_t p, uint8_t c)
+{
     oled_cmd(0xB0 | (p & 7));
     oled_cmd(0x00 | (c & 0x0F));
     oled_cmd(0x10 | ((c >> 4) & 0x0F));
 }
 
-/*=== 字体 ===*/
+/*=== 字体 6x8 (ASCII 0x20~0x5F) ===*/
 static const uint8_t f6x8[][6] = {
     {0x00,0x00,0x00,0x00,0x00,0x00},{0x00,0x00,0x5F,0x00,0x00,0x00},
     {0x00,0x07,0x00,0x07,0x00,0x00},{0x14,0x7F,0x14,0x7F,0x14,0x00},
@@ -106,50 +113,41 @@ static const uint8_t f6x8[][6] = {
     {0x04,0x02,0x01,0x02,0x04,0x00},{0x40,0x40,0x40,0x40,0x40,0x00},
 };
 
-/*=== 初始化 PA10/PA11 为 GPIO + 上拉 ===*/
-static void oled_gpio_init(void)
-{
-    DL_GPIO_initDigitalInputFeatures(IOMUX_PINCM21,
-        DL_GPIO_INVERSION_DISABLE, DL_GPIO_RESISTOR_PULL_UP,
-        DL_GPIO_HYSTERESIS_DISABLE, DL_GPIO_WAKEUP_DISABLE);
-    DL_GPIO_initDigitalInputFeatures(IOMUX_PINCM22,
-        DL_GPIO_INVERSION_DISABLE, DL_GPIO_RESISTOR_PULL_UP,
-        DL_GPIO_HYSTERESIS_DISABLE, DL_GPIO_WAKEUP_DISABLE);
-    DL_GPIO_disableOutput(OLED_SDA_PORT, OLED_SDA_PIN);
-    DL_GPIO_disableOutput(OLED_SCL_PORT, OLED_SCL_PIN);
-    DL_GPIO_clearPins(OLED_SDA_PORT, OLED_SDA_PIN);
-    DL_GPIO_clearPins(OLED_SCL_PORT, OLED_SCL_PIN);
-    delay_cycles(CPUCLK_FREQ / 100);
-}
-
 void oled_init(void)
 {
-    oled_gpio_init();
-    delay_cycles(CPUCLK_FREQ / 10);
-    oled_cmd(0xAE); oled_cmd(0xD5); oled_cmd(0x80);
-    oled_cmd(0xA8); oled_cmd(0x3F);
-    oled_cmd(0xD3); oled_cmd(0x00); oled_cmd(0x40);
-    oled_cmd(0x8D); oled_cmd(0x14);
-    oled_cmd(0x20); oled_cmd(0x00);
-    oled_cmd(0xA1); oled_cmd(0xC8);
-    oled_cmd(0xDA); oled_cmd(0x12);
-    oled_cmd(0x81); oled_cmd(0xCF);
-    oled_cmd(0xD9); oled_cmd(0xF1);
-    oled_cmd(0xDB); oled_cmd(0x40);
-    oled_cmd(0xA4); oled_cmd(0xA6);
+    /* SSD1306 标准初始化序列 (128x64) */
+    delay_cycles(CPUCLK_FREQ / 100);      /* 上电稳定 */
+    oled_cmd(0xAE);                       /* display off */
+    oled_cmd(0xD5); oled_cmd(0x80);       /* display clock divide */
+    oled_cmd(0xA8); oled_cmd(0x3F);       /* multiplex = 64 */
+    oled_cmd(0xD3); oled_cmd(0x00);       /* display offset = 0 */
+    oled_cmd(0x40);                       /* start line = 0 */
+    oled_cmd(0x8D); oled_cmd(0x14);       /* enable charge pump */
+    oled_cmd(0x20); oled_cmd(0x00);       /* horizontal addressing (这里用 page 模式也兼容) */
+    oled_cmd(0xA1);                       /* segment remap */
+    oled_cmd(0xC8);                       /* COM scan direction */
+    oled_cmd(0xDA); oled_cmd(0x12);       /* COM pins */
+    oled_cmd(0x81); oled_cmd(0xCF);       /* contrast */
+    oled_cmd(0xD9); oled_cmd(0xF1);       /* pre-charge */
+    oled_cmd(0xDB); oled_cmd(0x40);       /* VCOM deselect */
+    oled_cmd(0xA4);                       /* display resume RAM */
+    oled_cmd(0xA6);                       /* normal display */
     oled_clear();
-    oled_cmd(0xAF);
+    oled_cmd(0xAF);                       /* display on */
     oled_show_string(0, 0, "OLED OK");
 }
 
 void oled_clear(void)
 {
-    uint8_t z[16] = {0};
+    uint8_t z[7] = {0};
     for (uint8_t p = 0; p < 8; p++) {
         oled_pos(p, 0);
-        for (uint8_t c = 0; c < 128; c += 16) oled_data(z, 16);
+        for (uint8_t c = 0; c < 128; c += 7) oled_data(z, 7);
     }
 }
+
+void oled_display_on(void)  { oled_cmd(0xAF); }
+void oled_display_off(void) { oled_cmd(0xAE); }
 
 void oled_show_char(uint8_t page, uint8_t col, char ch)
 {

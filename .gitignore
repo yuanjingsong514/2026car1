@@ -11,3 +11,4 @@ device.opt
 device.cmd.genlibs
 Event.dot
 .tmp_icm45686/
+*.bak
