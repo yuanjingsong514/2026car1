@@ -152,6 +152,9 @@ void line_track_run(void)
      * diff = diff_raw * DIFF_SCALE_NUM >> DIFF_SCALE_SHIFT */
     diff = (int16_t)((diff_raw * DIFF_SCALE_NUM) >> DIFF_SCALE_SHIFT);
 
+    /*--- 差速量限幅: |diff|≤LINE_MAX_DIFF, 限制内外轮百分比之差最大20% ---*/
+    diff = clamp_pct(diff, -LINE_MAX_DIFF, LINE_MAX_DIFF);
+
     /*--- 左右 PWM 百分比 (外侧轮保持基础速度, 内侧轮减速) ---*/
     if (diff > 0) {
         left_pct  = s_base_speed;
