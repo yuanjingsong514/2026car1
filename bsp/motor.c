@@ -20,6 +20,7 @@
 
 #include "motor.h"
 #include "ti_msp_dl_config.h"
+#include "system.h"   /* CPUCLK_FREQ, delay_cycles 用 */
 
 /* PWM 周期 — 对应 SysConfig 里 PWM_MOTOR1/PWM_MOTOR2 的 timerCount (999+1=1000) */
 #define PWM_PERIOD 1000u
@@ -69,5 +70,21 @@ void Motor_setSpeed(int16_t leftPct, int16_t rightPct)
 
 void Motor_stop(void)
 {
+    Motor_setSpeed(0, 0);
+}
+
+void Motor_brake(int16_t brakePct, uint16_t brakeMs)
+{
+    /* 限幅制动占空比到 [1, 100] */
+    if (brakePct < 1)   brakePct = 1;
+    if (brakePct > 100) brakePct = 100;
+
+    /* 短时反转制动: 两轮都反转, 消耗惯性 */
+    Motor_setSpeed(-brakePct, -brakePct);
+    /* 阻塞延时 brakeMs (每ms = CPUCLK_FREQ/1000 个周期) */
+    for (uint16_t i = 0; i < brakeMs; i++) {
+        delay_cycles(CPUCLK_FREQ / 1000u);
+    }
+    /* 制动结束断电, 减速箱自锁维持 */
     Motor_setSpeed(0, 0);
 }

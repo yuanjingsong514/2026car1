@@ -37,4 +37,9 @@ void Motor_setSpeed(int16_t leftPct, int16_t rightPct);
 /* 紧急停车：两路占空比清 0，滑行/自由停车。 */
 void Motor_stop(void);
 
+/* 刹车：先短时反转制动(消耗惯性)，再断电。
+ * brakePct=反转制动占空比(正数, 内部取负), brakeMs=制动持续ms。
+ * 阻塞实现——停车是瞬时事件, 卡几十ms无妨。减速箱自锁维持刹车后状态。 */
+void Motor_brake(int16_t brakePct, uint16_t brakeMs);
+
 #endif /* __MOTOR_H__ */

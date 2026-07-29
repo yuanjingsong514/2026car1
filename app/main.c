@@ -53,6 +53,10 @@ static uint32_t millis(void)
 /* 主循环周期：5ms (200Hz) */
 #define CONTROL_LOOP_DELAY_CYCLES (CPUCLK_FREQ / 200)
 
+/* 停车刹车参数: 反转制动占空比% / 持续ms。停车瞬间短时反转把惯性刹掉, 再断电。 */
+#define BRAKE_PCT               40      /* 反转制动占空比40%(★实车调: 太小刹不住, 太大反冲) */
+#define BRAKE_MS                150     /* 制动持续150ms(★实车调: 太短没刹完, 太长倒退) */
+
 /* VM 电压采样周期：每 25 个 tick (0.5s) 测一次 */
 #define VM_SENSE_PERIOD_TICKS 25u
 
@@ -70,7 +74,7 @@ static uint32_t millis(void)
 
 /*=== 编码器圈数换算(实车标定)===
  * ENCODER_PULSES_PER_REV: 跑道1圈对应的编码器脉冲数(左右平均)。实车精调。 */
-#define ENCODER_PULSES_PER_REV   20150
+#define ENCODER_PULSES_PER_REV   20100
 
 /*=== 圈数停车(编码器)===
  * 跑够 FINISH_LAPS 圈 → 永久停车。圈数 = 左右平均脉冲/ENCODER_PULSES_PER_REV。
@@ -534,7 +538,7 @@ int main(void)
             gSystemRunning = !gSystemRunning;
             if (!gSystemRunning) {
                 Steering_holdCenter();
-                line_track_stop();
+                Motor_brake(BRAKE_PCT, BRAKE_MS);   /* 短时反转制动把惯性刹掉, 再断电 */
                 run_ms = millis() - run_start_ms;   /* 停车: 算最终真实时长, 冻结 */
                 oled_show_time(run_ms);             /* 立即刷新, 冻结最终时间 */
                 oled_show_laps();                    /* 停车: 冻结最终圈数 */
@@ -588,7 +592,7 @@ int main(void)
             if (laps >= FINISH_LAPS) {
                 gSystemRunning = false;              /* 永久停(同S2停) */
                 Steering_holdCenter();
-                line_track_stop();
+                Motor_brake(BRAKE_PCT, BRAKE_MS);   /* 短时反转制动把惯性刹掉, 再断电 */
                 oled_show_time(run_ms);              /* 冻结最终时间 */
                 oled_show_laps();                    /* 冻结最终圈数 */
                 Steering_tick();
