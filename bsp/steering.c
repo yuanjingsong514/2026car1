@@ -20,6 +20,11 @@
 /* 平滑运动：Steering_tick() 用一阶低通(系数0.3)朝目标脉宽逼近，
  * 大跳变起步快、接近目标渐慢，比固定步长更柔。 */
 
+/* 机械死区补偿(停止死区)：目标与实际脉宽容差 ≤ 此值时直接对齐并停，
+ * 不再每拍强制走1μs —— 消除"到位后±1μs来回跳"的振荡(MG996R虚位也吞掉)。
+ * 实车若仍抖可调大(如5),若到位不够准可调小(如2)。参考 ackermann_car。 */
+#define STEERING_DEADBAND_US    3u
+
 /* 舵机当前实际脉宽，初值跟 SysConfig 里 ccValue 的初始值一致 */
 static uint16_t gServoCurrentPulseUs = SERVO_PULSE_CENTER_US;
 
@@ -72,19 +77,24 @@ void Steering_setPulseUs(uint16_t pulseUs)
 
 void Steering_tick(void)
 {
-    if (gServoCurrentPulseUs == gServoTargetPulseUs) {
+    int32_t diff = (int32_t)gServoTargetPulseUs - (int32_t)gServoCurrentPulseUs;
+
+    /* 机械死区补偿: 目标与实际容差 ≤ STEERING_DEADBAND_US → 直接对齐并停。
+     * 避免一阶低通在末端算出 step<1 时强制±1, 在目标附近来回跳产生振荡。 */
+    int32_t abs_diff = (diff >= 0) ? diff : -diff;
+    if (abs_diff <= (int32_t)STEERING_DEADBAND_US) {
+        if (diff == 0) {
+            return;                       /* 已到位, 不动 */
+        }
+        gServoCurrentPulseUs = gServoTargetPulseUs;   /* 死区内一步到位, 停 */
+        servoSetPulseUs(gServoCurrentPulseUs);
         return;
     }
 
-    /* 一阶低通滤波：每步朝目标走剩余差的 30%（系数 0.3）。
-     * 大跳变(如探头切换 1320→1025)时起步快、越接近目标越慢 = 指数曲线，
-     * 比固定步长更柔、无明显阶跃感。
-     * 整数实现：step = diff * 3 / 10；|step|<1 时强制 ±1，保证最终精确到位不卡死。 */
-    int32_t diff = (int32_t)gServoTargetPulseUs - (int32_t)gServoCurrentPulseUs;
+    /* 一阶低通滤波: 每步朝目标走剩余差的 30%(系数 0.3)。
+     * 大跳变起步快、越接近目标越慢 = 指数曲线, 比固定步长更柔。
+     * 整数实现 step = diff*3/10; 末端由上面死区收口, 不再强制±1。 */
     int32_t step = (diff * 3) / 10;
-    if (step == 0 && diff != 0) {
-        step = (diff > 0) ? 1 : -1;     /* 小差值兜底，避免在目标附近停滞 */
-    }
     gServoCurrentPulseUs = (uint16_t)((int32_t)gServoCurrentPulseUs + step);
     servoSetPulseUs(gServoCurrentPulseUs);
 }

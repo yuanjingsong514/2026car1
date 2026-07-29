@@ -25,6 +25,25 @@
 #include <math.h>
 
 /*===========================================================================
+ * SysTick 硬件毫秒时基 — 精确墙钟, 与主循环耗时解耦
+ *   Cortex-M0+ 内核自带, 不占外设定时器。1ms 一次中断累加 g_systick_ms。
+ *   行驶计时用 millis()-run_start_ms 算真实墙钟, 不受主循环每圈
+ *   耗时(传感器UART/OLED I2C/PD等, 均>5ms)影响 —— 修"OLED时间比现实慢"。
+ *===========================================================================*/
+static volatile uint32_t g_systick_ms = 0;
+
+void SysTick_Handler(void)
+{
+    g_systick_ms++;
+}
+
+/* 32位读在 M0+ 上是原子的, 直接返回即可 */
+static uint32_t millis(void)
+{
+    return g_systick_ms;
+}
+
+/*===========================================================================
  * 配置
  *===========================================================================*/
 #define ICM_TEST_MODE           0       /* 1=ICM独立测试, 0=正常循迹模式   */
@@ -49,6 +68,19 @@
 /* 自检周期：每 100 个 tick (500ms) */
 #define SELFCHECK_TICKS 100u
 
+/*=== 编码器圈数换算(实车标定)===
+ * ENCODER_PULSES_PER_REV: 跑道1圈对应的编码器脉冲数(左右平均)。实车精调。 */
+#define ENCODER_PULSES_PER_REV   20150
+
+/*=== 圈数停车(编码器)===
+ * 跑够 FINISH_LAPS 圈 → 永久停车。圈数 = 左右平均脉冲/ENCODER_PULSES_PER_REV。
+ * 起跑时 gMotor*TotalPulses 清零, 故从起跑算。 */
+#define FINISH_LAPS             1u      /* 跑够1圈自动停(★实车调) */
+
+/* ★临时标定开关: 1=OLED显示原始脉冲数(÷1000千), 0=显示圈数。
+ *   标定PPR时设1, 读完数据改回0。当前已标定完(PPR=24000), 保持0。 */
+#define LAP_DEBUG_PULSE         0
+
 /*===========================================================================
  * 12路灰度传感器 — 中间/外侧分区边界
  *
@@ -58,17 +90,19 @@
  *===========================================================================*/
 
 /*===========================================================================
- * 舵机脉宽标定策略（精确点位查表版）
- *  - 直线区(探头5/6, |positionIndex|≤0.5 死区): 舵机回中 1500μs
- *  - 右舵点位(实车标定): 7=1570 · 8=1620 · 9=1710μs
- *  - 左舵对称:           4=1430 · 3=1380 · 2=1290μs
- *  死区外按相邻探头点位分段线性插值 → 落在两探头之间也连续平滑。
- *  具体查表见 pulseFromAbsPosition()。
+ * 舵机脉宽标定策略（精确点位查表版, 全12路）
+ *  - 死区(|positionIndex|≤STEER_DEADZONE=0.35): 舵机锁死1500μs + 后轮PD差速对中
+ *  - 死区外(|pos|>0.5): 舵机查表纠偏 + 两轮同速
+ *      右舵 6=1500 · 7=1540 · 8=1580 · 9=1620 · 10=1660 · 11=1720μs (实车标定, 非均匀)
+ *      左舵 5=1500 · 4=1460 · 3=1420 · 2=1380 · 1=1340 · 0=1280μs (关于1500镜像)
+ *  探头5/6 均为1500(回中), 纠偏从探头7开始爬, 到探头11(1720μs)接近右满舵1750。
+ *  sensor 已解除屏蔽, 全12路参与。具体见 pulseFromAbsPosition()。
  *===========================================================================*/
+#define STEER_DEADZONE          0.35f   /* 对中死区:|pos|≤0.35 舵机锁1500+后轮PD差速, 超出走舵机查表 */
 
-/* 丢线追舵：右转(顺时针,脉宽>1500)丢线时舵机打满到1720,把线找回来。轮速保持。 */
+/* 丢线追舵：右转(顺时针,脉宽>1500)丢线时舵机打满到1710,把线找回来。轮速保持。 */
 #define STEER_CENTER_US        1500u
-#define LOSS_RIGHT_FULL_US     1720u   /* 右转丢线 → 舵机右满舵(顺时针救线) */
+#define LOSS_RIGHT_FULL_US     1710u   /* 右转丢线 → 舵机右满舵(顺时针救线) */
 
 /*===========================================================================
  * 舵机 + 后轮差速协同循迹策略（按探头分区）
@@ -269,23 +303,29 @@ static float sensorPositionToIndex(int16_t position)
  *===========================================================================*/
 static uint16_t pulseFromAbsPosition(float absPosition)
 {
-    /* 锚点: {absPosition, 脉宽μs} —— 与上表一一对应 */
-    static const float anchor_pos[4] = { 0.5f, 1.5f, 2.5f, 3.5f };
-    static const uint16_t anchor_us[4] = { 1500u, 1570u, 1620u, 1710u };
+    /* 探头锚点: {absPosition, 脉宽μs} —— 6/7/8/9/10/11 点位(实车标定)。
+     * positionIndex = sum/2, 故单探头压线时: 6→0.5, 7→1.0, 8→1.5, 9→2.0, 10→2.5, 11→3.0
+     * (已修正旧版锚点偏大的错位)。探头6=1500(回中值), 纠偏从7开始爬。 */
+    static const float anchor_pos[6] = { 0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f };
+    static const uint16_t anchor_us[6] = { 1500u, 1540u, 1580u, 1620u, 1660u, 1720u };
 
-    if (absPosition <= anchor_pos[0]) {
-        return 1500u;                       /* 死区/中心 → 回中 */
+    /* 死区内(|pos|≤STEER_DEADZONE): 回中, 不纠偏 */
+    if (absPosition <= STEER_DEADZONE) {
+        return 1500u;
     }
-    for (uint8_t i = 1; i < 4; i++) {
+
+    for (uint8_t i = 0; i < 6; i++) {
         if (absPosition <= anchor_pos[i]) {
-            /* 落在 [i-1, i] 区间, 线性插值 */
-            float frac = (absPosition - anchor_pos[i - 1])
-                       / (anchor_pos[i] - anchor_pos[i - 1]);
-            return (uint16_t)((float)anchor_us[i - 1]
-                              + frac * (float)(anchor_us[i] - anchor_us[i - 1]));
+            /* 落在死区边界~anchor[i] 或相邻探头区间, 线性插值。
+             * i=0 时下界取死区边界(STEER_DEADZONE, 1500); 否则取上一锚点。 */
+            float lo_pos = (i == 0) ? STEER_DEADZONE : anchor_pos[i - 1];
+            uint16_t lo_us = (i == 0) ? 1500u : anchor_us[i - 1];
+            float frac = (absPosition - lo_pos) / (anchor_pos[i] - lo_pos);
+            return (uint16_t)((float)lo_us
+                              + frac * (float)(anchor_us[i] - lo_us));
         }
     }
-    return anchor_us[3];                    /* 超出最外探头 → 钳到端点 1710 */
+    return anchor_us[5];                    /* 超出最外探头(11) → 钳到端点 1720 */
 }
 
 /*===========================================================================
@@ -315,6 +355,45 @@ static void oled_show_time(uint32_t run_ms)
 }
 
 /*===========================================================================
+ * 辅助: 把累计脉冲(左右平均)显示成圈数 "LAP:NN"
+ *   圈数 = (右脉冲 + 左脉冲) / 2 / ENCODER_PULSES_PER_REV
+ *   起跑时清零, 停车冻结。显示在 page 6(屏幕底部), 与时间(页3)同列居中。
+ *===========================================================================*/
+static void oled_show_laps(void)
+{
+    int32_t avg = (gMotor1TotalPulses + gMotor2TotalPulses) / 2;  /* 左右平均脉冲 */
+    if (avg < 0) avg = 0;
+
+    char t[16];
+    uint8_t n = 0;
+
+#if LAP_DEBUG_PULSE
+    /* ★临时标定: 显示原始脉冲数(÷1000, 单位千), 用于实测 PPR。
+     *   读完数据后把 LAP_DEBUG_PULSE 改回 0 即恢复圈数显示。
+     *   PPR = 显示值×1000 ÷ 真实圈数。 */
+    uint32_t pulses_k = (uint32_t)avg / 1000u;
+    t[n++] = 'P'; t[n++] = ':';
+    char num[10];
+    uint8_t tn = 0;
+    if (pulses_k == 0) num[tn++] = '0';
+    uint32_t v = pulses_k;
+    while (v > 0 && tn < 9) { num[tn++] = (char)('0' + (v % 10)); v /= 10; }
+    while (tn > 0) t[n++] = num[--tn];
+#else
+    uint32_t laps = (uint32_t)avg / (uint32_t)ENCODER_PULSES_PER_REV;
+    t[n++] = 'L'; t[n++] = 'A'; t[n++] = 'P'; t[n++] = ':';
+    char num[8];
+    uint8_t tn = 0;
+    if (laps == 0) num[tn++] = '0';
+    uint32_t v = laps;
+    while (v > 0 && tn < 7) { num[tn++] = (char)('0' + (v % 10)); v /= 10; }
+    while (tn > 0) t[n++] = num[--tn];
+#endif
+    t[n] = '\0';
+    oled_show_string(6, 43, t);            /* page 6, 居中列 */
+}
+
+/*===========================================================================
  * 主函数
  *===========================================================================*/
 int main(void)
@@ -325,6 +404,10 @@ int main(void)
      *     用来二分定位"OLED 黑屏"是代码问题还是硬件/接线问题。
      *═══════════════════════════════════════════════════════════════*/
     SYSCFG_DL_init();
+
+    /* SysTick 1ms 时基: 重装载 = 32MHz/1000 = 32000 → 1ms 中断, 精确墙钟。 */
+    SysTick_Config(CPUCLK_FREQ / 1000u);
+
     oled_init();                       /* 第一时间点亮 OLED */
     oled_status(0, "BOOT");
 
@@ -425,7 +508,8 @@ int main(void)
     oled_clear();
     oled_show_time(0);                 /* 初始显示 00:00.0，等待启动 */
 
-    uint32_t run_ms = 0;               /* 行驶累计时间 (ms)，停车冻结 */
+    uint32_t run_ms = 0;               /* 行驶累计时间 (ms), SysTick真实墙钟 */
+    uint32_t run_start_ms = 0;         /* 起跑时刻的 SysTick 毫秒戳 */
     uint16_t tick = 0;
     uint16_t vmSenseTicks = 0;
     int16_t  yaw = 0;
@@ -451,10 +535,17 @@ int main(void)
             if (!gSystemRunning) {
                 Steering_holdCenter();
                 line_track_stop();
-                oled_show_time(run_ms);   /* 停车：立即刷新，冻结最终时间 */
+                run_ms = millis() - run_start_ms;   /* 停车: 算最终真实时长, 冻结 */
+                oled_show_time(run_ms);             /* 立即刷新, 冻结最终时间 */
+                oled_show_laps();                    /* 停车: 冻结最终圈数 */
             } else {
-                run_ms = 0;               /* 启动：计时清零 */
+                run_start_ms = millis();            /* 启动: 记起跑时刻, 计时从0开始 */
+                run_ms = 0;
+                gMotor1TotalPulses = 0;  /* 启动: 圈数清零, 从起跑算 */
+                gMotor2TotalPulses = 0;
+                oled_clear();            /* 清掉 page6 的 "YAW:" 等初始化残留 */
                 oled_show_time(run_ms);
+                oled_show_laps();
             }
         }
 
@@ -480,23 +571,39 @@ int main(void)
             continue;
         }
 
-        /*=== 行驶计时累加 (每 tick = 5ms) ===*/
-        run_ms += 5;
+        /*=== 行驶计时: SysTick 真实墙钟, 跟循环耗时无关 ===*/
+        run_ms = millis() - run_start_ms;
 
         /*=== 读灰度传感器位置 ===
          * sensor_calc_position() 返回 int16_t position (范围约 -550~+550)
          * 转为 float positionIndex (范围约 -5.5~+5.5) */
         int16_t position = sensor_calc_position();
 
-        /*=== 舵机 + 后轮协同 ===
-         *   舵机: 全程按位置查表纠偏(6/7/8/9=1500/1570/1620/1710μs, 左舵对称)
-         *   电机: 仅探头2/9(最外侧急弯)枢轴转 内0/外60；
-         *         探头3/4/5/6/7/8 两轮同速 LINE_BASE_SPEED、不差速，转向全靠舵机
-         *   全白丢线 → 轮速冻结 + 右舵救线1720μs */
-        bool left_outer  = sensor_get_raw(2);
-        bool right_outer = sensor_get_raw(9);
-        bool left_arc   = left_outer;    /* 左弧线: 仅探头2(急弯才枢轴转) */
-        bool right_arc  = right_outer;   /* 右弧线: 仅探头9 */
+        /*=== 圈数停车: 左右平均脉冲折算圈数 ≥ FINISH_LAPS → 永久停车 ===
+         *   圈数 = (gMotor1+gMotor2)/2 / ENCODER_PULSES_PER_REV。 */
+        {
+            int32_t avg_pulses = (gMotor1TotalPulses + gMotor2TotalPulses) / 2;
+            if (avg_pulses < 0) avg_pulses = 0;
+            uint32_t laps = (uint32_t)avg_pulses / (uint32_t)ENCODER_PULSES_PER_REV;
+            if (laps >= FINISH_LAPS) {
+                gSystemRunning = false;              /* 永久停(同S2停) */
+                Steering_holdCenter();
+                line_track_stop();
+                oled_show_time(run_ms);              /* 冻结最终时间 */
+                oled_show_laps();                    /* 冻结最终圈数 */
+                Steering_tick();
+                delay_cycles(CONTROL_LOOP_DELAY_CYCLES);
+                continue;
+            }
+        }
+
+        /*=== 舵机 + 后轮协同(直道/弯道分工)===
+         *   直道(|pos|≤0.5, 探头5/6): 舵机锁死1500, 后轮PD差速对中(差速≤10)
+         *   弯道(|pos|>0.5): 舵机查表纠偏(6/7/8/9=1540/1580/1620/1660μs), 两轮同速
+         *   两侧急弯(探头2+9): 回中 + 两轮同速
+         *   全白丢线 → 轮速冻结 + 右舵救线1710μs */
+        bool left_outer  = sensor_get_raw(1);    /* 左急弯: 探头1(12路启用, 原2) */
+        bool right_outer = sensor_get_raw(10);   /* 右急弯: 探头10(原9); 留0/11作极限冗余 */
 
         if (left_outer && right_outer) {
             /* 两侧急弯同时触发（十字/T 字/全黑）→ 当作直行，回中 + 两轮同速 */
@@ -524,42 +631,28 @@ int main(void)
             float positionIndex = sensorPositionToIndex(position);
             gLastPositionIndex = positionIndex;
             gLastPositionValid = true;
-
-            /* 舵机: 按线位置精确查表(见 pulseFromAbsPosition)。
-             * |pos|≤0.5 回中;死区外按 6/7/8/9 = 1500/1570/1620/1710μs 分段插值。
-             * 左舵(positionIndex<0)对称到 1500/1430/1380/1290μs。 */
             float absPosition = (positionIndex < 0.0f) ? -positionIndex : positionIndex;
-            uint16_t pulseUs = pulseFromAbsPosition(absPosition);
-            if (positionIndex < 0.0f) {
-                /* 左舵: 关于 1500μs 镜像 (右舵增量变左舵减量) */
-                pulseUs = (uint16_t)(1500u + 1500u - pulseUs);
-            }
-            Steering_setPulseUs(pulseUs);
 
-            /* 电机: 全程两轮同速 LINE_BASE_SPEED、不差速，转向 100% 靠舵机摆动纠偏。
-             *       (探头2/9 不再枢轴转，与直道同速；丢线时冻结 last_*_pct)
-             * 每个分支下发后更新 last_*_pct，供丢线冻结复现 */
-            if (left_arc && right_arc) {
-                /* 两侧同时（十字边缘）→ 当作直行，两轮同速 */
-                Motor_setSpeed(LINE_BASE_SPEED, LINE_BASE_SPEED);
-                g_telem_left  = LINE_BASE_SPEED;
-                g_telem_right = LINE_BASE_SPEED;
-                last_left_pct  = LINE_BASE_SPEED;
-                last_right_pct = LINE_BASE_SPEED;
-            } else if (left_arc) {
-                Motor_setSpeed(LINE_BASE_SPEED, LINE_BASE_SPEED);  /* 左急弯: 两轮同速,舵机纠偏 */
-                g_telem_left  = LINE_BASE_SPEED;
-                g_telem_right = LINE_BASE_SPEED;
-                last_left_pct  = LINE_BASE_SPEED;
-                last_right_pct = LINE_BASE_SPEED;
-            } else if (right_arc) {
-                Motor_setSpeed(LINE_BASE_SPEED, LINE_BASE_SPEED);  /* 右急弯: 两轮同速,舵机纠偏 */
-                g_telem_left  = LINE_BASE_SPEED;
-                g_telem_right = LINE_BASE_SPEED;
-                last_left_pct  = LINE_BASE_SPEED;
-                last_right_pct = LINE_BASE_SPEED;
+            /*=== 直道/弯道分流(以 STEER_DEADZONE 为界)===
+             * 直道(|pos|≤0.5): 舵机锁死回中1500, 靠后轮PD差速对中(差速≤LINE_MAX_DIFF)
+             * 弯道(|pos|>0.5): 舵机查表纠偏, 后轮两轮同速不差速 */
+            if (absPosition <= STEER_DEADZONE) {
+                /* === 直道: 舵机锁1500 + 后轮PD差速 === */
+                Steering_setPulseUs(STEER_CENTER_US);   /* 舵机锁死回中 */
+                line_track_run();                        /* 后轮PD差速对中(内部限幅差速≤10) */
+                last_left_pct  = g_telem_left;          /* 读回实际下发值, 供丢线冻结 */
+                last_right_pct = g_telem_right;
             } else {
-                /* 非弧线(直线/过渡区): 两轮同速、不差速，转向只靠舵机 */
+                /* === 弯道: 舵机查表纠偏 + 两轮同速 === */
+                uint16_t pulseUs = pulseFromAbsPosition(absPosition);
+                if (positionIndex < 0.0f) {
+                    /* 左舵: 关于 1500μs 镜像 (右舵增量变左舵减量) */
+                    pulseUs = (uint16_t)(1500u + 1500u - pulseUs);
+                }
+                Steering_setPulseUs(pulseUs);
+
+                /* 电机: 两轮同速 LINE_BASE_SPEED、不差速, 转向靠舵机。
+                 *       (丢线时冻结 last_*_pct) */
                 Motor_setSpeed(LINE_BASE_SPEED, LINE_BASE_SPEED);
                 g_telem_left  = LINE_BASE_SPEED;
                 g_telem_right = LINE_BASE_SPEED;
@@ -595,6 +688,7 @@ int main(void)
             tick = 0;
             uart_pid_send_telemetry();
             oled_show_time(run_ms);
+            oled_show_laps();              /* 圈数显示(page 6) */
         }
 
         /*=== ICM 统计 (每 1s) ===*/
