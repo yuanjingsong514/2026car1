@@ -30,15 +30,4 @@ extern volatile int16_t  g_telem_pos;
 extern volatile int16_t  g_telem_left;
 extern volatile int16_t  g_telem_right;
 
-/*===========================================================================
- * 接收端行缓冲 (RX_DISPLAY_MODE 用)
- *   0 = 发送端 / 循迹模式（默认）
- *   1 = 接收端
- *===========================================================================*/
-#define RX_DISPLAY_MODE         0       /* 默认循迹模式 */
-
-#define RX_LINE_MAX             32
-extern volatile char     g_rx_line[RX_LINE_MAX];
-extern volatile uint8_t  g_rx_line_ready;
-
 #endif /* __SYSTEM_H__ */

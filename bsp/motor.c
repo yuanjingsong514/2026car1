@@ -32,13 +32,26 @@ static int16_t clampPct(int16_t pct)
     return pct;
 }
 
+/* 刹车标志值：Motor_setSpeed 传入此值代表该轮"主动刹车"（不是滑行）。
+ * 利用 [-100,100] 之外的特殊值做约定，clampPct 之前拦截。 */
+#define MOTOR_BRAKE_PCT         999
+
 /* 按"符号-幅值"方式驱动一个电机的两路 PWM 通道：
  *   pct >= 0：正转通道（fwdIdx）给占空比，反转通道（revIdx）给 0
  *   pct <  0：反转通道给占空比，正转通道给 0
+ *   pct == MOTOR_BRAKE_PCT：两路都给满 → AT8236 的 IN1=1,IN2=1 电机短接，
+ *                            主动刹车（锁死），区别于两路都 0 的"滑行"。
  * (PWM_PERIOD - 1) 而不是 PWM_PERIOD 做分母上限：定时器向下/向上计数边界处理 */
 static void setChannelPct(GPTIMER_Regs *inst, DL_TIMER_CC_INDEX fwdIdx,
     DL_TIMER_CC_INDEX revIdx, int16_t pct)
 {
+    if (pct == MOTOR_BRAKE_PCT) {
+        /* 主动刹车：两路 PWM 都给满占空比，电机两端短接产生反电动势阻力 */
+        DL_Timer_setCaptureCompareValue(inst, PWM_PERIOD - 1u, fwdIdx);
+        DL_Timer_setCaptureCompareValue(inst, PWM_PERIOD - 1u, revIdx);
+        return;
+    }
+
     pct = clampPct(pct);
 
     uint32_t duty = ((pct < 0) ? (uint32_t)(-pct) : (uint32_t)pct) * (PWM_PERIOD - 1u) / 100u;

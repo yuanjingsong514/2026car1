@@ -2,6 +2,12 @@
  * @file    line_track.h
  * @brief   循迹控制模块 — PD 控制 (整数移位) + PWM 限幅
  *
+ * ⚠️ 本模块的 PD 差速路径已废弃：主循环（main.c）的循迹差速已改由
+ *    drive_control.c 的 DriveControl_tick() 处理（完整对齐 ackermann_car：
+ *    二值查表 + ramp 平滑 + 内/外轮堵转补偿）。main.c 不再调用 line_track_run()。
+ *    本文件保留是因为 line_track_get_debug() 仍被 uart_pid.c 的遥测帧调用，
+ *    删除会导致链接错误。line_track_init() 仍被 main.c 调用（无害）。
+ *
  * 基于 "最完美循迹" 的差速控制风格:
  *   传感器位置 ──→ P+D ──→ 差速量 ──→ 限幅 ──→ AT8236 电机 (-100~+100%)
  *

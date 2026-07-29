@@ -11,15 +11,17 @@
 
 static volatile uint8_t g_binary[12];   /* 0=白 1=黑 */
 static volatile uint8_t g_ready = 0;    /* 新数据就绪 */
+/* ★ 新帧标志：ISR 收到完整帧时置 1，sensor_consume_new_frame() 读走后清 0。
+ * 与 g_ready 分开是因为 g_ready 被 sensor_calc_position() 消费掉了，
+ * 而 main.c 的 D 项需要独立判断"这一 tick 到底有没有新数据"——主循环
+ * 200Hz 远快于传感器帧率，不区分就会把同一帧当成多帧，D 项算出的
+ * 差分大部分 tick 是 0、偶尔一个大跳变，是脉冲噪声而不是导数。 */
+static volatile uint8_t g_new_frame = 0;
 static int16_t  g_last_position;        /* 上次位置 */
-/* g_rx_count 定义在 main.c */
 
 static uint8_t s_buf[12];
 static uint8_t s_idx = 0;
 static uint8_t s_rx   = 0;  /* 0=等'#' 1=收数据 */
-
-/* 接收端行缓冲写指针 (RX_DISPLAY_MODE 用) */
-static uint8_t s_rxline_idx = 0;
 
 /*===========================================================================
  * 诊断计数器 (非 static, 调试器按符号直接看) — 排查"传感器收没收到数据"
@@ -39,33 +41,10 @@ volatile uint32_t g_rx_frame_fail = 0;
 
 /*===========================================================================
  * 喂一个字节给传感器解析器 — 由 UART ISR 调用
- *
- * ★ RX_DISPLAY_MODE=1 时, 走"行缓冲"分支: 把可显字符累积进 g_rx_line,
- *   遇 \n 结束并置 g_rx_line_ready, 供 main 读取后显示到 OLED。
- *   (传感器 '#'..'!' 协议分支保留, 仅循迹模式用, 接收端不会进入)
+ *   '#'..12位..'!' 协议：收到 '!' 时把 12 位二值化后写 g_binary。
  *===========================================================================*/
 void sensor_feed_byte(uint8_t b)
 {
-#if RX_DISPLAY_MODE
-    /*=== 接收端: 行缓冲 ===*/
-    if (b == '\n') {
-        g_rx_line[s_rxline_idx] = '\0';     /* 截断成 C 字符串 */
-        g_rx_line_ready = 1;
-        s_rxline_idx = 0;
-        return;
-    }
-    if (b == '\r') {
-        return;                             /* 忽略 CR, 以 \n 为行尾 */
-    }
-    if (s_rxline_idx < (RX_LINE_MAX - 1)) {
-        g_rx_line[s_rxline_idx++] = (char)b;
-    } else {
-        /* 溢出: 丢弃本行, 重新等下一行 */
-        s_rxline_idx = 0;
-    }
-    return;
-#else
-    /*=== 循迹模式: 12 路灰度传感器 '#'..'!' 协议 ===*/
     g_rx_byte_total++;
     g_rx_last_byte = b;
 
@@ -77,7 +56,16 @@ void sensor_feed_byte(uint8_t b)
     if (b == '!') {
         for (uint8_t i = 0; i < 12; i++)
             g_binary[i] = (s_buf[i] == '1') ? 1 : 0;
+        /* ★ 屏蔽最外侧 4 路（0、1、10、11），只用中间 8 路（2~9）。
+         * 新模块外侧探头噪声大/安装不可靠，强制清零让下游所有逻辑
+         *   （位置质心、black_count、A点横线检测）自动只看中间 8 路。
+         * 中间 2~9 关于中心 5.5 仍完全对称，位置算法无需任何改动。 */
+        g_binary[0] = 0;
+        g_binary[1] = 0;
+        g_binary[10] = 0;
+        g_binary[11] = 0;
         g_ready = 1;
+        g_new_frame = 1;   /* ★ 供 main.c D 项判断"本 tick 是否有新数据" */
         g_rx_frame_ok++;
         s_rx = 0;
         return;
@@ -89,7 +77,6 @@ void sensor_feed_byte(uint8_t b)
         g_rx_frame_fail++;
         s_rx = 0;
     }
-#endif
 }
 
 /*===========================================================================
@@ -152,6 +139,18 @@ uint8_t sensor_get_black_count(void)
 uint8_t sensor_get_raw(uint8_t idx)
 {
     return (idx < 12) ? g_binary[idx] : 0;
+}
+
+/* 消费"新帧"标志：返回自上次调用以来是否收到过完整新帧，并清零。
+ * main.c 用它决定这一 tick 要不要更新 D 项微分（只有真有新数据时
+ * 差分才有意义），避免重复读同一帧把 D 项算成脉冲噪声。 */
+uint8_t sensor_consume_new_frame(void)
+{
+    if (g_new_frame) {
+        g_new_frame = 0;
+        return 1;
+    }
+    return 0;
 }
 
 int16_t sensor_get_last_position(void) { return g_last_position; }

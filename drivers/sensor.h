@@ -31,6 +31,7 @@ void    sensor_feed_byte(uint8_t byte);   /* UART ISR调用 */
 int16_t sensor_calc_position(void);
 uint8_t sensor_get_black_count(void);
 uint8_t sensor_get_raw(uint8_t index);
+uint8_t sensor_consume_new_frame(void);   /* 本 tick 是否收到新帧（读后清零）*/
 bool    sensor_is_cross(void);
 bool    sensor_is_lost(void);
 int16_t sensor_get_last_position(void);

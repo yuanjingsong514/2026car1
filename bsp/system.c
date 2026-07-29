@@ -15,7 +15,3 @@ volatile int32_t  g_enc_right_count = 0;
 volatile int16_t  g_telem_pos       = 0;
 volatile int16_t  g_telem_left      = 0;
 volatile int16_t  g_telem_right     = 0;
-
-/* 接收端行缓冲 (RX_DISPLAY_MODE 用, sensor_feed_byte 写, main 读) */
-volatile char     g_rx_line[RX_LINE_MAX] = {0};
-volatile uint8_t  g_rx_line_ready = 0;

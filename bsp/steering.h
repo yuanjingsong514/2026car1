@@ -29,6 +29,14 @@ void Steering_setAngle(float steerRatio);
 /* 回中（steerRatio=0），不阻塞。 */
 void Steering_holdCenter(void);
 
+/* 丢线+转弯时用：直接打到满锁，方向由 direction 符号决定
+ * （正=打右满锁，负=打左满锁，传 getCurrentCurvature() 的返回值即可）。 */
+void Steering_lockMaxTurn(float direction);
+
+/* 车辆当前实际曲率（1/cm，>0＝右转，<0＝左转，0＝直行）。算的是当前平滑
+ * 爬升到的脉宽对应的曲率，给 drive_control.c 的差速补偿用。 */
+float Steering_getCurrentCurvature(void);
+
 /* 每次控制循环调用一次：把舵机实际脉宽朝目标脉宽走一步。 */
 void Steering_tick(void);
 
