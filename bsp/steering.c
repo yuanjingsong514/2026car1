@@ -15,7 +15,7 @@
 /* 舵机脉宽标定值（微秒） */
 #define SERVO_PULSE_LEFT_US   1000u
 #define SERVO_PULSE_CENTER_US 1500u
-#define SERVO_PULSE_RIGHT_US  1800u
+#define SERVO_PULSE_RIGHT_US  1750u   /* 右打满 1750μs（原1800，探头9满舵值）*/
 
 /* 平滑运动：Steering_tick() 用一阶低通(系数0.3)朝目标脉宽逼近，
  * 大跳变起步快、接近目标渐慢，比固定步长更柔。 */

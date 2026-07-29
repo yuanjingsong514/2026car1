@@ -43,6 +43,9 @@
 /* OLED 遥测周期：每 40 个 tick (200ms) */
 #define OLED_TELEM_TICKS 40u
 
+/* OLED 行驶计时刷新周期：每 20 个 tick (100ms)，够显示到十分位 */
+#define TIME_DISPLAY_TICKS 20u
+
 /* 自检周期：每 100 个 tick (500ms) */
 #define SELFCHECK_TICKS 100u
 
@@ -69,32 +72,17 @@
  * 舵机 + 后轮差速协同循迹策略（按探头分区）
  *
  *  探头编号（站在车后往前看）：0=车最左 ... 5,6=中间 ... 11=车最右
- *   - 急弯区（探头 0/1/2 / 9/10/11）：舵机打满 + 内轮锁死0 + 外轮加速
- *   - 过渡区（探头 3/4 / 7/8）：舵机按位置加强介入 + 后轮 PD 差速
- *   - 直线区（探头 5/6）：舵机滤掉回中 + 后轮 PD 差速
- *
- *  外侧打死转弯时的后轮速度（百分比）：
- *   - 急弯枢轴转：内侧轮锁死 0 当支点，外侧轮加速到 OUTER_WHEEL_PCT 推车转向
- *   - INNER=0 是自由滑行(两路PWM都0)，不是反转刹车；要更激进可改负值
+ *   - 舵机: 全部探头按位置统一线性（MIDDLE_ZONE 内回中，其余线性映射到 MAX）
+ *   - 电机: 弧线(探头2/3/4 或 7/8/9)枢轴转 内轮0/外轮60；直线(5/6) PD 差速
+ *   - 内轮 0 = 自由滑行(两路PWM都0)，阿克曼结构下会被动滚
  *===========================================================================*/
-#define OUTER_WHEEL_PCT        60      /* 急弯外圈轮速度%（>base 40，加速推转向）*/
-#define INNER_WHEEL_PCT        -35     /* 急弯内圈轮速度% = -35 强制动当锚点(几乎锁死)*/
-#define INNER_WHEEL_PCT_LEFT   -35     /* 左转内轮=左轮，同样 -35 强制动       */
-#define ARC_OUTER_PCT          55      /* 探头3/4 弧线枢轴左转的外轮(右轮)速度% */
-
-/* 急弯舵机角度（-1~+1，绝对值<1 表示不打满，往中位回一点）。
- * 探头9 右急弯收 0.85: 右满舵 1800→1725μs，回退约 15%。
- * 探头2 左急弯用直接脉宽 LEFT_SHARP_PULSE_US，可比打满(1000μs)再多打一点。 */
-#define SHARP_TURN_STEER       0.85f
-#define LEFT_SHARP_PULSE_US    1000u   /* 探头2 左急弯目标脉宽(μs)，=左满舵 */
-#define S3_PULSE_US            1170u   /* 探头3 固定脉宽 */
-#define S4_PULSE_US            1300u   /* 探头4 固定脉宽 */
-#define RIGHT_SHARP_PULSE_US   1800u   /* 探头9 右急弯目标脉宽(μs)，=右满舵 */
+#define OUTER_WHEEL_PCT        60      /* 弧线外圈轮速度%（内轮0，外轮60，速差60）*/
 
 /*===========================================================================
  * 全局缓冲区 (static 避免栈溢出)
  *===========================================================================*/
-static char g_ob[26];          /* OLED 格式化缓冲区 (行0用到24字节)    */
+/* OLED 现在只显示行驶时间，格式化在 oled_show_time() 内用局部缓冲，
+ * 原 g_ob 遥测缓冲区已不再需要。 */
 
 #if RX_DISPLAY_MODE
 /*===========================================================================
@@ -269,6 +257,32 @@ static float sensorPositionToIndex(int16_t position)
 }
 
 /*===========================================================================
+ * 辅助: 把行驶时间 (ms) 显示成 "MM:SS.D" (分:秒.十分位)
+ *   run_ms 由主循环按 5ms/tick 累加，停车时冻结不涨。
+ *   6x8 字体每字符 6 列，"MM:SS.D" 共 7 字符 = 42 列，
+ *   128 列屏居中起始列 = (128-42)/2 = 43。
+ *===========================================================================*/
+static void oled_show_time(uint32_t run_ms)
+{
+    uint32_t total_ds = run_ms / 100;      /* 总十分之一秒 */
+    uint32_t d   = total_ds % 10;          /* 十分位       */
+    uint32_t sec = (total_ds / 10) % 60;   /* 秒           */
+    uint32_t min = (total_ds / 600);       /* 分           */
+    if (min > 99) min = 99;                /* 防溢出，封顶 99:59.9 */
+
+    char t[8];
+    t[0] = '0' + (char)(min / 10);
+    t[1] = '0' + (char)(min % 10);
+    t[2] = ':';
+    t[3] = '0' + (char)(sec / 10);
+    t[4] = '0' + (char)(sec % 10);
+    t[5] = '.';
+    t[6] = '0' + (char)d;
+    t[7] = '\0';
+    oled_show_string(3, 43, t);            /* 第3页(屏幕纵向居中), 居中列 */
+}
+
+/*===========================================================================
  * 主函数
  *===========================================================================*/
 int main(void)
@@ -372,14 +386,22 @@ int main(void)
     uart_putstr("UART RX ENABLED\r\n");
 
     /*═══════════════════════════════════════════════════════════════
-     * 阶段 2: 循迹运行 — 上电自检结束后自动开始
-     *   S2 仍可用：运行中按 S2 紧急停车，再按恢复。
+     * 阶段 2: 等待 S2 启动 — OLED 只显示行驶时间
+     *   按一次 S2 开始跑并从 0 计时；再按一次停车并冻结时间显示。
      *═══════════════════════════════════════════════════════════════*/
-    gSystemRunning = true;             /* ★ 上电自动跑（无需按 S2） */
+    gSystemRunning = false;            /* ★ 上电不自动跑，等按 S2 */
+    oled_clear();
+    oled_show_time(0);                 /* 初始显示 00:00.0，等待启动 */
+
+    uint32_t run_ms = 0;               /* 行驶累计时间 (ms)，停车冻结 */
     uint16_t tick = 0;
     uint16_t vmSenseTicks = 0;
     int16_t  yaw = 0;
     int16_t  gyr_filt = 0;
+
+    /* 丢线冻结: 记录最后一次实际下发的左右轮速，丢线时原样复现 */
+    int16_t last_left_pct  = 0;
+    int16_t last_right_pct = 0;
 
     /* 诊断统计: 滑动记录 ICM raw 的最大/最小值 */
     int16_t d_min = 32000;
@@ -391,15 +413,16 @@ int main(void)
     kalman1_init_adaptive(&kf_gyro, 0.5f, 0.5f, 20.0f);
 
     while (1) {
-        /*=== S2 启停开关（运行中紧急停车 / 恢复）===*/
+        /*=== S2 启停开关：按一次启动并从0计时，再按停车并冻结时间 ===*/
         if (StartSwitch_consumeToggleEvent()) {
             gSystemRunning = !gSystemRunning;
             if (!gSystemRunning) {
                 Steering_holdCenter();
                 line_track_stop();
-                oled_status(0, "STOPPED  S2:GO");
+                oled_show_time(run_ms);   /* 停车：立即刷新，冻结最终时间 */
             } else {
-                oled_status(0, "RUN");
+                run_ms = 0;               /* 启动：计时清零 */
+                oled_show_time(run_ms);
             }
         }
 
@@ -418,12 +441,15 @@ int main(void)
             gVmMilliVolts = VmSense_getVoltageMilliVolts();
         }
 
-        /*=== 停止状态：只推进舵机，不跑控制逻辑 ===*/
+        /*=== 停止状态：只推进舵机，不跑控制逻辑，时间冻结不涨 ===*/
         if (!gSystemRunning) {
             Steering_tick();
             delay_cycles(CONTROL_LOOP_DELAY_CYCLES);
             continue;
         }
+
+        /*=== 行驶计时累加 (每 tick = 5ms) ===*/
+        run_ms += 5;
 
         /*=== 读灰度传感器位置 ===
          * sensor_calc_position() 返回 int16_t position (范围约 -550~+550)
@@ -436,61 +462,61 @@ int main(void)
          *   全白丢线 → line_track_run() 内部冻结上次有效输出 */
         bool left_outer  = sensor_get_raw(2);
         bool right_outer = sensor_get_raw(9);
-        bool s3 = sensor_get_raw(3);   /* 探头3: 电机也走枢轴左转(与探头2同) */
-        bool s4 = sensor_get_raw(4);   /* 探头4: 舵机固定脉宽 */
+        bool s3 = sensor_get_raw(3);   /* 左过渡外缘 */
+        bool s4 = sensor_get_raw(4);   /* 左过渡内缘 */
+        bool s7 = sensor_get_raw(7);   /* 右过渡内缘 */
+        bool s8 = sensor_get_raw(8);   /* 右过渡外缘 */
+        bool left_arc   = left_outer || s3 || s4;   /* 左弧线: 探头2/3/4 */
+        bool right_arc  = right_outer || s8 || s7;  /* 右弧线: 探头9/8/7 */
 
         if (left_outer && right_outer) {
             /* 两侧急弯同时触发（十字/T 字/全黑）→ 当作直行，回中 */
             Steering_holdCenter();
             line_track_run();
         } else if (sensor_is_lost()) {
-            /* 全白丢线 → 冻结上次输出 */
+            /* 全白丢线 → 冻结轮速+舵机(保持上个姿态，弧线丢线则继续枢轴转) */
             gLastPositionValid = false;
-            line_track_run();
+            Motor_setSpeed(last_left_pct, last_right_pct);
+            g_telem_left  = last_left_pct;
+            g_telem_right = last_right_pct;
+            /* 舵机不碰: Steering_tick 维持上次目标脉宽，天然冻结 */
         } else {
             /* === 正常循迹 === */
             float positionIndex = sensorPositionToIndex(position);
             gLastPositionIndex = positionIndex;
             gLastPositionValid = true;
 
-            /* 舵机: 探头2/3/4/5/6/9 各自固定脉宽；仅 7/8 走位置线性 */
-            /* 舵机: 探头2/3/4/9 固定脉宽；探头5/6 回中1500μs；仅7/8 走位置线性 */
-            if (left_outer) {
-                Steering_setPulseUs(LEFT_SHARP_PULSE_US);    /* 探头2: 1000μs 左满舵 */
-            } else if (right_outer) {
-                Steering_setPulseUs(RIGHT_SHARP_PULSE_US);   /* 探头9: 1800μs 右满舵 */
-            } else if (s3) {
-                Steering_setPulseUs(S3_PULSE_US);            /* 探头3: 1170μs */
-            } else if (s4) {
-                Steering_setPulseUs(S4_PULSE_US);            /* 探头4: 1300μs */
-            } else if (sensor_get_raw(5) || sensor_get_raw(6)) {
-                Steering_holdCenter();                       /* 直线区(5/6): 回中 1500μs */
-            } else {
-                /* 仅探头7/8(或更靠右)走位置线性 */
-                float absPosition = (positionIndex < 0.0f) ? -positionIndex : positionIndex;
-                float t = (absPosition - GRAYSCALE_MIDDLE_ZONE_MAX_ABS_POSITION)
-                    / (GRAYSCALE_MAX_ABS_POSITION - GRAYSCALE_MIDDLE_ZONE_MAX_ABS_POSITION);
-                if (t < 0.0f) t = 0.0f;
-                if (t > 1.0f) t = 1.0f;
-                Steering_setAngle((positionIndex < 0.0f) ? -t : t);
-            }
+            /* 舵机: 无死区，从正中就按位置线性转向。
+             * position 0 → 舵机回中(1500μs)，|position| 增到 MAX → 满舵。
+             * 单一斜率、从 0 开始，最线性。 */
+            float absPosition = (positionIndex < 0.0f) ? -positionIndex : positionIndex;
+            float t = absPosition / GRAYSCALE_MAX_ABS_POSITION;
+            if (t > 1.0f) t = 1.0f;
+            Steering_setAngle((positionIndex < 0.0f) ? -t : t);
 
-            /* 电机: 探头2 枢轴左转(右轮60) / 探头3/4 枢轴左转(右轮55) /
-             *       探头9 枢轴右转(左轮60) / 其余 PD 差速 */
-            if (left_outer) {
-                Motor_setSpeed(INNER_WHEEL_PCT_LEFT, OUTER_WHEEL_PCT);  /* 探头2: 左-35/右60 */
-                g_telem_left  = INNER_WHEEL_PCT_LEFT;
-                g_telem_right = OUTER_WHEEL_PCT;
-            } else if (s3 || s4) {
-                Motor_setSpeed(INNER_WHEEL_PCT_LEFT, ARC_OUTER_PCT);    /* 探头3/4: 左-35/右55 */
-                g_telem_left  = INNER_WHEEL_PCT_LEFT;
-                g_telem_right = ARC_OUTER_PCT;
-            } else if (right_outer) {
-                Motor_setSpeed(OUTER_WHEEL_PCT, INNER_WHEEL_PCT);
-                g_telem_left  = OUTER_WHEEL_PCT;
-                g_telem_right = INNER_WHEEL_PCT;
-            } else {
+            /* 电机: 弧线(探头2/3/4 或 7/8/9)枢轴转 内0/外60；直线(5/6) PD 差速
+             * 每个分支下发后更新 last_*_pct，供丢线冻结复现 */
+            if (left_arc && right_arc) {
+                /* 两侧同时（十字边缘）→ 当作直行 */
                 line_track_run();
+                last_left_pct  = g_telem_left;     /* 读回 line_track 实际下发值 */
+                last_right_pct = g_telem_right;
+            } else if (left_arc) {
+                Motor_setSpeed(0, OUTER_WHEEL_PCT);           /* 左弧: 左轮0/右轮60 */
+                g_telem_left  = 0;
+                g_telem_right = OUTER_WHEEL_PCT;
+                last_left_pct  = 0;
+                last_right_pct = OUTER_WHEEL_PCT;
+            } else if (right_arc) {
+                Motor_setSpeed(OUTER_WHEEL_PCT, 0);           /* 右弧: 左轮60/右轮0 */
+                g_telem_left  = OUTER_WHEEL_PCT;
+                g_telem_right = 0;
+                last_left_pct  = OUTER_WHEEL_PCT;
+                last_right_pct = 0;
+            } else {
+                line_track_run();                              /* 直线(5/6): PD 差速 */
+                last_left_pct  = g_telem_left;
+                last_right_pct = g_telem_right;
             }
         }
 
@@ -513,68 +539,14 @@ int main(void)
         /*=== 舵机平滑步进 ===*/
         Steering_tick();
 
-        /*=== OLED + 遥测 (每 200ms) ===*/
+        /*=== OLED 行驶计时 + UART 遥测 (每 100ms) ===
+         * OLED 只显示行驶时间 MM:SS.D，其余信息全部移除。
+         * UART 遥测保留（PB6-TX 上位机仍可看轮速/位置）。 */
         tick++;
-        if (tick >= OLED_TELEM_TICKS) {
+        if (tick >= TIME_DISPLAY_TICKS) {
             tick = 0;
             uart_pid_send_telemetry();
-
-            /* OLED 第0行: 左右轮速度% + 位置
-             *   L:+045 R:+045 P:+0550
-             *   速度即 Motor_setSpeed 的百分比目标值，位置是灰度加权(±550) */
-            g_ob[0]='L'; g_ob[1]=':';
-            fmt_i16(g_ob + 2, g_telem_left);   g_ob[7]=' ';
-            g_ob[8]='R'; g_ob[9]=':';
-            fmt_i16(g_ob + 10, g_telem_right); g_ob[15]=' ';
-            g_ob[16]='P'; g_ob[17]=':';
-            fmt_i16(g_ob + 18, g_telem_pos);   g_ob[23]=0;
-            oled_show_string(0, 0, g_ob);
-
-            /* OLED 第2行: 12路灰度传感器实时黑白条
-             *   S:[###..####..]
-             *   # = 检测到黑线，. = 白。探头0(左)~11(右) 从左到右排列
-             *   一眼看出黑线在车的哪个位置、压了几路 */
-            g_ob[0]='S'; g_ob[1]=':'; g_ob[2]='[';
-            for (uint8_t i = 0; i < 12; i++) {
-                g_ob[3 + i] = sensor_get_raw(i) ? '#' : '.';
-            }
-            g_ob[15]=']'; g_ob[16]=' '; g_ob[17]='n';
-            g_ob[18]=':';
-            g_ob[19] = '0' + (sensor_get_black_count() / 10) % 10;
-            g_ob[20] = '0' + sensor_get_black_count() % 10;
-            g_ob[21]=0;
-            oled_show_string(2, 0, g_ob);
-
-            /* OLED 第4行: ★ 传感器诊断计数（排查全白问题，修好后换回编码器）
-             *   B:字节总数 F:成功帧 X:失败帧 L:最近字节(十六进制)
-             *   B=0 → 中断没触发（接线/波特率）；B涨F=0 → 收到但解析失败 */
-            extern volatile uint32_t g_rx_byte_total;
-            extern volatile uint32_t g_rx_frame_ok;
-            extern volatile uint32_t g_rx_frame_fail;
-            extern volatile uint8_t  g_rx_last_byte;
-            g_ob[0]='B'; g_ob[1]=':';
-            fmt_i32(g_ob + 2, (int32_t)g_rx_byte_total);   g_ob[8]=' ';
-            g_ob[9]='F'; g_ob[10]=':';
-            fmt_i32(g_ob + 11, (int32_t)g_rx_frame_ok);    g_ob[17]=' ';
-            g_ob[18]='L'; g_ob[19]=':';
-            g_ob[20]="0123456789ABCDEF"[(g_rx_last_byte>>4)&0xF];
-            g_ob[21]="0123456789ABCDEF"[g_rx_last_byte&0xF];
-            g_ob[22]=0;
-            oled_show_string(4, 0, g_ob);
-
-            /* OLED 第6行: 陀螺 DPS + VM 电压 */
-            g_ob[0]='G'; g_ob[1]=':';
-            fmt_fix1(g_ob + 2, (int16_t)((int32_t)icm45686_read_gyro_z() * 10 / 131));
-            g_ob[8]=' '; g_ob[9]='V'; g_ob[10]=':';
-            {
-                uint32_t v = gVmMilliVolts / 100;
-                g_ob[11] = '0' + (v / 100) % 10;
-                g_ob[12] = '0' + (v / 10) % 10;
-                g_ob[13] = '.';
-                g_ob[14] = '0' + (v % 10);
-                g_ob[15] = 'V'; g_ob[16] = ' '; g_ob[17] = 0;
-            }
-            oled_show_string(6, 0, g_ob);
+            oled_show_time(run_ms);
         }
 
         /*=== ICM 统计 (每 1s) ===*/
