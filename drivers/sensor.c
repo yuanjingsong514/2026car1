@@ -14,6 +14,14 @@ static volatile uint8_t g_ready = 0;    /* 新数据就绪 */
 static int16_t  g_last_position;        /* 上次位置 */
 /* g_rx_count 定义在 main.c */
 
+/*===========================================================================
+ * 探头屏蔽掩码 — 被屏蔽的探头不参与位置加权、不计入黑线计数、
+ * sensor_get_raw() 对其返回 0（让 main.c 的急弯判断自动失效）。
+ * bit=1 表示该探头被屏蔽（已拆除/不使用）。
+ * 当前屏蔽: 探头 0、1（左最外两路）、10、11（右最外两路）。
+ *===========================================================================*/
+#define SENSOR_MASKED(idx)  (((1u<<0)|(1u<<1)|(1u<<10)|(1u<<11)) & (1u<<(idx)))
+
 static uint8_t s_buf[12];
 static uint8_t s_idx = 0;
 static uint8_t s_rx   = 0;  /* 0=等'#' 1=收数据 */
@@ -127,7 +135,7 @@ int16_t sensor_calc_position(void)
     }
 
     for (i = 0; i < 12; i++) {
-        if (g_binary[i]) sum += w[i];
+        if (g_binary[i] && !SENSOR_MASKED(i)) sum += w[i];
     }
 
     pos = sum * 50;
@@ -145,12 +153,14 @@ int16_t sensor_calc_position(void)
 uint8_t sensor_get_black_count(void)
 {
     uint8_t i, n = 0;
-    for (i = 0; i < 12; i++) if (g_binary[i]) n++;
+    for (i = 0; i < 12; i++) if (g_binary[i] && !SENSOR_MASKED(i)) n++;
     return n;
 }
 
 uint8_t sensor_get_raw(uint8_t idx)
 {
+    /* 屏蔽探头一律返回 0（白），让上层急弯判断不再触发它们 */
+    if (SENSOR_MASKED(idx)) return 0;
     return (idx < 12) ? g_binary[idx] : 0;
 }
 

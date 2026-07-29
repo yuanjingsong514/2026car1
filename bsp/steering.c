@@ -13,14 +13,12 @@
 #include "ti_msp_dl_config.h"
 
 /* 舵机脉宽标定值（微秒） */
-#define SERVO_PULSE_LEFT_US   1150u
+#define SERVO_PULSE_LEFT_US   1000u
 #define SERVO_PULSE_CENTER_US 1500u
 #define SERVO_PULSE_RIGHT_US  1800u
 
-/* 平滑运动步长：每次 tick 朝目标走这么多微秒。
- * 丝滑调校：50→35us/tick，舵机转向更柔、机械衔接无顿挫，
- * 满程 650us 约 19 步、5ms 主循环下 ≈95ms 走完，既顺又不拖沓。 */
-#define STEERING_TICK_STEP_US 35u
+/* 平滑运动：Steering_tick() 用一阶低通(系数0.3)朝目标脉宽逼近，
+ * 大跳变起步快、接近目标渐慢，比固定步长更柔。 */
 
 /* 舵机当前实际脉宽，初值跟 SysConfig 里 ccValue 的初始值一致 */
 static uint16_t gServoCurrentPulseUs = SERVO_PULSE_CENTER_US;
@@ -65,18 +63,28 @@ void Steering_holdCenter(void)
     gServoTargetPulseUs = SERVO_PULSE_CENTER_US;
 }
 
+void Steering_setPulseUs(uint16_t pulseUs)
+{
+    /* 直接设目标脉宽，绕过 pulseFromSteerRatio 的 [-1,+1]→[1000,1800] 限幅。
+     * 由 Steering_tick() 平滑逼近，调用方负责确保 pulseUs 在舵机机械安全范围内。 */
+    gServoTargetPulseUs = pulseUs;
+}
+
 void Steering_tick(void)
 {
     if (gServoCurrentPulseUs == gServoTargetPulseUs) {
         return;
     }
 
-    if (gServoCurrentPulseUs < gServoTargetPulseUs) {
-        uint16_t remaining = gServoTargetPulseUs - gServoCurrentPulseUs;
-        gServoCurrentPulseUs += (remaining < STEERING_TICK_STEP_US) ? remaining : STEERING_TICK_STEP_US;
-    } else {
-        uint16_t remaining = gServoCurrentPulseUs - gServoTargetPulseUs;
-        gServoCurrentPulseUs -= (remaining < STEERING_TICK_STEP_US) ? remaining : STEERING_TICK_STEP_US;
+    /* 一阶低通滤波：每步朝目标走剩余差的 30%（系数 0.3）。
+     * 大跳变(如探头切换 1320→1025)时起步快、越接近目标越慢 = 指数曲线，
+     * 比固定步长更柔、无明显阶跃感。
+     * 整数实现：step = diff * 3 / 10；|step|<1 时强制 ±1，保证最终精确到位不卡死。 */
+    int32_t diff = (int32_t)gServoTargetPulseUs - (int32_t)gServoCurrentPulseUs;
+    int32_t step = (diff * 3) / 10;
+    if (step == 0 && diff != 0) {
+        step = (diff > 0) ? 1 : -1;     /* 小差值兜底，避免在目标附近停滞 */
     }
+    gServoCurrentPulseUs = (uint16_t)((int32_t)gServoCurrentPulseUs + step);
     servoSetPulseUs(gServoCurrentPulseUs);
 }

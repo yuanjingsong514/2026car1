@@ -53,22 +53,43 @@
  * 超出这个范围就是外侧10路，舵机介入修正。
  * 这个值应与 sensor.c 的权重表对齐（12探头，weight_i=i-5.5，加权平均）。
  *===========================================================================*/
-#define GRAYSCALE_MIDDLE_ZONE_MAX_ABS_POSITION 0.3f
-#define GRAYSCALE_MAX_ABS_POSITION 5.5f
 
 /*===========================================================================
- * 舵机 + 后轮差速协同循迹策略
+ * 分区边界策略（偏线性版）
+ *  - 直线区(探头5/6, |positionIndex|≤MIDDLE_ZONE)：舵机固定 1480μs，PD 差速
+ *  - 过渡区(探头3/4/7/8)：舵机按位置线性介入，PD 差速
+ *  - 急弯区(探头2/9)：舵机固定(1025/1800μs) + 电机枢轴转
+ *  MIDDLE_ZONE=0.5: 纯5/6(|index|≈0.5)回中1500μs；
+ *  MAX=2.2: 探头3/4 自动减少(3≈1206/4≈1355)，3↔8跨度约470μs
+ *===========================================================================*/
+#define GRAYSCALE_MIDDLE_ZONE_MAX_ABS_POSITION 0.5f
+#define GRAYSCALE_MAX_ABS_POSITION 2.2f   /* 调小=舵机更早更狠介入（pos到2.2满舵）★ 实车调 */
+
+/*===========================================================================
+ * 舵机 + 后轮差速协同循迹策略（按探头分区）
  *
  *  探头编号（站在车后往前看）：0=车最左 ... 5,6=中间 ... 11=车最右
- *   - 左外侧 3 路（探头 0/1/2）触发：舵机打满左 + 后轮强左转差速
- *   - 右外侧 3 路（探头 9/10/11）触发：舵机打满右 + 后轮强右转差速
- *   - 中间区/过渡区（探头 3~8）：舵机按位置线性 + line_track 正常 PD 差速
+ *   - 急弯区（探头 0/1/2 / 9/10/11）：舵机打满 + 内轮锁死0 + 外轮加速
+ *   - 过渡区（探头 3/4 / 7/8）：舵机按位置加强介入 + 后轮 PD 差速
+ *   - 直线区（探头 5/6）：舵机滤掉回中 + 后轮 PD 差速
  *
- *  外侧打死转弯时的后轮速度（百分比，对齐 LINE_MAX_SPEED/LINE_MIN_SPEED 量级）：
- *   - 外侧轮（转弯外圈）给 OUTER_WHEEL_PCT，内侧轮（内圈）给 INNER_WHEEL_PCT
+ *  外侧打死转弯时的后轮速度（百分比）：
+ *   - 急弯枢轴转：内侧轮锁死 0 当支点，外侧轮加速到 OUTER_WHEEL_PCT 推车转向
+ *   - INNER=0 是自由滑行(两路PWM都0)，不是反转刹车；要更激进可改负值
  *===========================================================================*/
-#define OUTER_WHEEL_PCT        70      /* 外侧打死转弯时，外圈轮速度%       */
-#define INNER_WHEEL_PCT        25      /* 外侧打死转弯时，内圈轮速度%（丝滑：不断电）*/
+#define OUTER_WHEEL_PCT        60      /* 急弯外圈轮速度%（>base 40，加速推转向）*/
+#define INNER_WHEEL_PCT        -35     /* 急弯内圈轮速度% = -35 强制动当锚点(几乎锁死)*/
+#define INNER_WHEEL_PCT_LEFT   -35     /* 左转内轮=左轮，同样 -35 强制动       */
+#define ARC_OUTER_PCT          55      /* 探头3/4 弧线枢轴左转的外轮(右轮)速度% */
+
+/* 急弯舵机角度（-1~+1，绝对值<1 表示不打满，往中位回一点）。
+ * 探头9 右急弯收 0.85: 右满舵 1800→1725μs，回退约 15%。
+ * 探头2 左急弯用直接脉宽 LEFT_SHARP_PULSE_US，可比打满(1000μs)再多打一点。 */
+#define SHARP_TURN_STEER       0.85f
+#define LEFT_SHARP_PULSE_US    1000u   /* 探头2 左急弯目标脉宽(μs)，=左满舵 */
+#define S3_PULSE_US            1170u   /* 探头3 固定脉宽 */
+#define S4_PULSE_US            1300u   /* 探头4 固定脉宽 */
+#define RIGHT_SHARP_PULSE_US   1800u   /* 探头9 右急弯目标脉宽(μs)，=右满舵 */
 
 /*===========================================================================
  * 全局缓冲区 (static 避免栈溢出)
@@ -409,51 +430,68 @@ int main(void)
          * 转为 float positionIndex (范围约 -5.5~+5.5) */
         int16_t position = sensor_calc_position();
 
-        /*=== 舵机 + 后轮差速协同（按探头分区）===
-         *   左外侧3路(0/1/2) → 舵机打满左 + 后轮强左转
-         *   右外侧3路(9/10/11) → 舵机打满右 + 后轮强右转
-         *   中间/过渡区(3~8) → 舵机线性 + line_track 正常 PD 差速
-         *   全白丢线 → 保持上次输出（line_track 内部已兜底用上次位置）*/
-        bool left_outer  = sensor_get_raw(0) || sensor_get_raw(1) || sensor_get_raw(2);
-        bool right_outer = sensor_get_raw(9) || sensor_get_raw(10) || sensor_get_raw(11);
+        /*=== 舵机 + 后轮差速协同（偏线性版）===
+         *   舵机: 探头2/3/4/9 固定脉宽；探头5/6 回中1500μs；探头7/8 位置线性
+         *   电机: 探头2 枢轴(右60)/探头3/4 枢轴(右55)/探头9 枢轴(左60)；其余 PD 差速
+         *   全白丢线 → line_track_run() 内部冻结上次有效输出 */
+        bool left_outer  = sensor_get_raw(2);
+        bool right_outer = sensor_get_raw(9);
+        bool s3 = sensor_get_raw(3);   /* 探头3: 电机也走枢轴左转(与探头2同) */
+        bool s4 = sensor_get_raw(4);   /* 探头4: 舵机固定脉宽 */
 
         if (left_outer && right_outer) {
-            /* 两侧外侧同时触发（十字/T 字/全黑）→ 当作直行，回中 */
+            /* 两侧急弯同时触发（十字/T 字/全黑）→ 当作直行，回中 */
             Steering_holdCenter();
             line_track_run();
-        } else if (left_outer) {
-            /* 黑线在车左外侧 → 舵机打满左 + 后轮强左转差速 */
-            Steering_setAngle(-1.0f);
-            Motor_setSpeed(INNER_WHEEL_PCT, OUTER_WHEEL_PCT);  /* 左轮慢/右轮快 = 左转 */
-            g_telem_left  = INNER_WHEEL_PCT;
-            g_telem_right = OUTER_WHEEL_PCT;
-        } else if (right_outer) {
-            /* 黑线在车右外侧 → 舵机打满右 + 后轮强右转差速 */
-            Steering_setAngle(1.0f);
-            Motor_setSpeed(OUTER_WHEEL_PCT, INNER_WHEEL_PCT);  /* 左轮快/右轮慢 = 右转 */
-            g_telem_left  = OUTER_WHEEL_PCT;
-            g_telem_right = INNER_WHEEL_PCT;
-        } else if (!sensor_is_lost()) {
-            /* 中间区/过渡区：舵机按位置线性 + line_track 正常 PD 差速 */
+        } else if (sensor_is_lost()) {
+            /* 全白丢线 → 冻结上次输出 */
+            gLastPositionValid = false;
+            line_track_run();
+        } else {
+            /* === 正常循迹 === */
             float positionIndex = sensorPositionToIndex(position);
             gLastPositionIndex = positionIndex;
             gLastPositionValid = true;
 
-            float absPosition = (positionIndex < 0.0f) ? -positionIndex : positionIndex;
-            if (absPosition <= GRAYSCALE_MIDDLE_ZONE_MAX_ABS_POSITION) {
-                Steering_holdCenter();
+            /* 舵机: 探头2/3/4/5/6/9 各自固定脉宽；仅 7/8 走位置线性 */
+            /* 舵机: 探头2/3/4/9 固定脉宽；探头5/6 回中1500μs；仅7/8 走位置线性 */
+            if (left_outer) {
+                Steering_setPulseUs(LEFT_SHARP_PULSE_US);    /* 探头2: 1000μs 左满舵 */
+            } else if (right_outer) {
+                Steering_setPulseUs(RIGHT_SHARP_PULSE_US);   /* 探头9: 1800μs 右满舵 */
+            } else if (s3) {
+                Steering_setPulseUs(S3_PULSE_US);            /* 探头3: 1170μs */
+            } else if (s4) {
+                Steering_setPulseUs(S4_PULSE_US);            /* 探头4: 1300μs */
+            } else if (sensor_get_raw(5) || sensor_get_raw(6)) {
+                Steering_holdCenter();                       /* 直线区(5/6): 回中 1500μs */
             } else {
+                /* 仅探头7/8(或更靠右)走位置线性 */
+                float absPosition = (positionIndex < 0.0f) ? -positionIndex : positionIndex;
                 float t = (absPosition - GRAYSCALE_MIDDLE_ZONE_MAX_ABS_POSITION)
                     / (GRAYSCALE_MAX_ABS_POSITION - GRAYSCALE_MIDDLE_ZONE_MAX_ABS_POSITION);
                 if (t < 0.0f) t = 0.0f;
                 if (t > 1.0f) t = 1.0f;
-                float steerRatio = (positionIndex < 0.0f) ? -t : t;
-                Steering_setAngle(steerRatio);
+                Steering_setAngle((positionIndex < 0.0f) ? -t : t);
             }
-            line_track_run();
-        } else {
-            gLastPositionValid = false;
-            line_track_run();   /* 丢线兜底，沿用上次位置 */
+
+            /* 电机: 探头2 枢轴左转(右轮60) / 探头3/4 枢轴左转(右轮55) /
+             *       探头9 枢轴右转(左轮60) / 其余 PD 差速 */
+            if (left_outer) {
+                Motor_setSpeed(INNER_WHEEL_PCT_LEFT, OUTER_WHEEL_PCT);  /* 探头2: 左-35/右60 */
+                g_telem_left  = INNER_WHEEL_PCT_LEFT;
+                g_telem_right = OUTER_WHEEL_PCT;
+            } else if (s3 || s4) {
+                Motor_setSpeed(INNER_WHEEL_PCT_LEFT, ARC_OUTER_PCT);    /* 探头3/4: 左-35/右55 */
+                g_telem_left  = INNER_WHEEL_PCT_LEFT;
+                g_telem_right = ARC_OUTER_PCT;
+            } else if (right_outer) {
+                Motor_setSpeed(OUTER_WHEEL_PCT, INNER_WHEEL_PCT);
+                g_telem_left  = OUTER_WHEEL_PCT;
+                g_telem_right = INNER_WHEEL_PCT;
+            } else {
+                line_track_run();
+            }
         }
 
         /*=== ICM Yaw 累加 ===*/

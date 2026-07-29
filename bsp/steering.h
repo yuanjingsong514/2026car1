@@ -29,6 +29,11 @@ void Steering_setAngle(float steerRatio);
 /* 回中（steerRatio=0），不阻塞。 */
 void Steering_holdCenter(void);
 
+/* 直接设置目标脉宽（微秒），绕过角度接口。
+ * 用于需要超出 ±1.0 角度范围的特殊点位（如急弯比打满再多打一点）。
+ * pulseUs 取值范围建议 [900, 1900]，超出机械极限可能损坏舵机。 */
+void Steering_setPulseUs(uint16_t pulseUs);
+
 /* 每次控制循环调用一次：把舵机实际脉宽朝目标脉宽走一步。 */
 void Steering_tick(void);
 

@@ -25,6 +25,11 @@ static int16_t  s_last_position;       /* 上次位置 (D 项微分 + 全白兜�
 static int16_t  s_pos_filt;           /* 位置低通滤波值                      */
 static int16_t  s_base_speed;          /* 基础速度 (百分比)                  */
 
+/*--- 丢线冻结: 记录丢线前最后一次有效的左右轮输出，丢线期间原样复用 ---*/
+static int16_t  s_last_left_pct;      /* 上次有效左轮百分比                  */
+static int16_t  s_last_right_pct;     /* 上次有效右轮百分比                  */
+static bool     s_have_last_output;   /* 是否已有有效输出可供冻结            */
+
 /*===========================================================================
  * 调试快照 — 每个控制周期更新, 供 main.c 遥测读取
  *===========================================================================*/
@@ -39,6 +44,10 @@ void line_track_init(void)
     s_last_position = 0;
     s_pos_filt      = 0;
     s_base_speed    = LINE_BASE_SPEED;
+
+    s_last_left_pct   = 0;
+    s_last_right_pct  = 0;
+    s_have_last_output = false;
 
     s_debug_p_term = 0;
     s_debug_d_term = 0;
@@ -69,6 +78,9 @@ void line_track_reset(void)
 {
     s_last_position = 0;
     s_pos_filt      = 0;
+    s_last_left_pct   = 0;
+    s_last_right_pct  = 0;
+    s_have_last_output = false;
     s_debug_p_term  = 0;
     s_debug_d_term  = 0;
     s_debug_diff    = 0;
@@ -98,13 +110,27 @@ void line_track_run(void)
     /*--- 读传感器 ---*/
     position = sensor_calc_position();
 
-    /*--- 全白丢线: 用上次位置代入同公式 (无缝过渡) ---*/
+    /*--- 全白丢线: 冻结上次有效输出 (位置/速度/姿态全部保持) ---
+     * ★ 关键改动: 丢线时不再用 s_last_position 代入 PD 重算（那样位置会在
+     *   滤波中持续漂移、速度跟着突变产生顿挫），而是直接复用丢线前最后一次
+     *   有效的左右轮百分比。小车完全沿用丢线前的姿态滑行，等重新压到线再接管。
+     *   首次上电从未压到线时无历史输出，则以基础速度直行兜底。 */
     if (sensor_get_black_count() == 0) {
-        position = s_last_position;
         s_debug_lost = 1;
-    } else {
-        s_debug_lost = 0;
+        if (s_have_last_output) {
+            left_pct  = s_last_left_pct;
+            right_pct = s_last_right_pct;
+        } else {
+            left_pct  = s_base_speed;
+            right_pct = s_base_speed;
+        }
+        g_telem_pos   = s_last_position;   /* 遥测显示上次位置，便于观察冻结 */
+        g_telem_left  = left_pct;
+        g_telem_right = right_pct;
+        Motor_setSpeed(left_pct, right_pct);
+        return;                            /* 跳过 PD，原样保持上次输出 */
     }
+    s_debug_lost = 0;
 
     /*--- 位置低通滤波 (治左右小幅快抖) ---
      * 丝滑调校：系数 3/8→2/8，截止频率更低，更彻底地滤掉传感器噪声，
@@ -138,6 +164,11 @@ void line_track_run(void)
     /*--- PWM 限幅 [LINE_MIN_SPEED, LINE_MAX_SPEED] ---*/
     left_pct  = clamp_pct(left_pct,  LINE_MIN_SPEED, LINE_MAX_SPEED);
     right_pct = clamp_pct(right_pct, LINE_MIN_SPEED, LINE_MAX_SPEED);
+
+    /*--- 记录本次有效输出，供下次丢线冻结复用 ---*/
+    s_last_left_pct   = left_pct;
+    s_last_right_pct  = right_pct;
+    s_have_last_output = true;
 
     /*--- 调试快照 ---*/
     s_debug_p_term = diff_p;
