@@ -77,23 +77,10 @@ void Steering_setPulseUs(uint16_t pulseUs)
 
 void Steering_tick(void)
 {
-    int32_t diff = (int32_t)gServoTargetPulseUs - (int32_t)gServoCurrentPulseUs;
-
-    /* 机械死区补偿: 目标与实际容差 ≤ STEERING_DEADBAND_US → 直接对齐并停。
-     * 避免一阶低通在末端算出 step<1 时强制±1, 在目标附近来回跳产生振荡。 */
-    int32_t abs_diff = (diff >= 0) ? diff : -diff;
-    if (abs_diff <= (int32_t)STEERING_DEADBAND_US) {
-        if (diff == 0) {
-            return;                       /* 已到位, 不动 */
-        }
-        gServoCurrentPulseUs = gServoTargetPulseUs;   /* 死区内一步到位, 停 */
-        servoSetPulseUs(gServoCurrentPulseUs);
-        return;
+    /* 无平滑: 每拍直接把舵机脉宽设为目标值, 立即响应。 */
+    if (gServoCurrentPulseUs == gServoTargetPulseUs) {
+        return;                       /* 已到位, 不动 */
     }
-
-    /* 一阶低通滤波: 每步朝目标走剩余差的 40%(系数 0.4, 平滑与响应折中)。
-     * 整数实现 step = diff*4/10。 */
-    int32_t step = (diff * 4) / 10;
-    gServoCurrentPulseUs = (uint16_t)((int32_t)gServoCurrentPulseUs + step);
+    gServoCurrentPulseUs = gServoTargetPulseUs;
     servoSetPulseUs(gServoCurrentPulseUs);
 }
