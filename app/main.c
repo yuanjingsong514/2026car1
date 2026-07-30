@@ -94,15 +94,17 @@ static uint32_t millis(void)
  *===========================================================================*/
 
 /*===========================================================================
- * 舵机脉宽标定策略（精确点位查表版, 全12路）
- *  - 死区(|positionIndex|≤STEER_DEADZONE=0.35): 舵机锁死1500μs + 后轮PD差速对中
- *  - 死区外(|pos|>0.5): 舵机查表纠偏 + 两轮同速
- *      右舵 6=1500 · 7=1540 · 8=1580 · 9=1620 · 10=1660 · 11=1720μs (实车标定, 非均匀)
- *      左舵 5=1500 · 4=1460 · 3=1420 · 2=1380 · 1=1340 · 0=1280μs (关于1500镜像)
- *  探头5/6 均为1500(回中), 纠偏从探头7开始爬, 到探头11(1720μs)接近右满舵1750。
- *  sensor 已解除屏蔽, 全12路参与。具体见 pulseFromAbsPosition()。
+ * 舵机脉宽标定策略（线性比例控制, 全12路）
+ *  - 舵机目标脉宽 = 1500 + positionIndex × STEER_KP (连续线性映射, 无分段)
+ *  - 死区(|positionIndex|≤STEER_SERVO_DEADZONE): 回中1500(吞5/6边界噪声防抖)
+ *  - 满舵封顶: 脉宽限制在 [SERVO_PULSE_LEFT_US, SERVO_PULSE_RIGHT_US]
+ *  - 后轮全程两轮同速 LINE_BASE_SPEED, 转向 100% 靠舵机线性纠偏
+ *  STEER_KP=42: 每1.0偏差=42μs≈15°, 弯道力度足
  *===========================================================================*/
-#define STEER_DEADZONE          0.35f   /* 对中死区:|pos|≤0.35 舵机锁1500+后轮PD差速, 超出走舵机查表 */
+#define STEER_KP                42.0f   /* 线性P系数: 舵机脉宽 = 1500 + pos×STEER_KP */
+#define STEER_SERVO_DEADZONE    0.25f   /* 舵机死区:|pos|≤0.25 回中1500(防5/6边界抖动) */
+#define SERVO_PULSE_LEFT_US     1000u   /* 左满舵机械极限μs */
+#define SERVO_PULSE_RIGHT_US    1750u   /* 右满舵机械极限μs */
 
 /* 丢线追舵：右转(顺时针,脉宽>1500)丢线时舵机打满到1710,把线找回来。轮速保持。 */
 #define STEER_CENTER_US        1500u
@@ -296,40 +298,27 @@ static float sensorPositionToIndex(int16_t position)
 }
 
 /*===========================================================================
- * 辅助: 按线位置(|positionIndex|)查表得舵机脉宽 —— 精确点位标定版
- *
- *  右舵点位(顺时针, 实车标定):
- *    探头6(|pos|≈0.5) 1500μs · 7(1.5) 1570μs · 8(2.5) 1620μs · 9(3.5) 1710μs
- *  左舵对称: 探头5 1500 · 4 1430 · 3 1380 · 2 1290
- *
- *  |pos|≤0.5 死区回中 1500;死区外按相邻探头点位分段线性插值(连续平滑);
- *  超出最外探头(≥3.5)钳到端点 1710(右)/1290(左),不超出机械范围。
+ * 辅助: 按线位置(positionIndex, 带符号)线性映射舵机脉宽
+ *   脉宽 = 1500 + positionIndex × STEER_KP, 满舵封顶到 [1000, 1750]
+ *   |positionIndex|≤STEER_SERVO_DEADZONE → 回中1500(吞5/6边界噪声)
+ *   线性映射无分段, 直道偏差小→舵量小, 自然丝滑。
  *===========================================================================*/
-static uint16_t pulseFromAbsPosition(float absPosition)
+static uint16_t pulseFromPositionIndex(float positionIndex)
 {
-    /* 探头锚点: {absPosition, 脉宽μs} —— 6/7/8/9/10/11 点位(实车标定)。
-     * positionIndex = sum/2, 故单探头压线时: 6→0.5, 7→1.0, 8→1.5, 9→2.0, 10→2.5, 11→3.0
-     * (已修正旧版锚点偏大的错位)。探头6=1500(回中值), 纠偏从7开始爬。 */
-    static const float anchor_pos[6] = { 0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f };
-    static const uint16_t anchor_us[6] = { 1500u, 1540u, 1580u, 1620u, 1660u, 1720u };
-
-    /* 死区内(|pos|≤STEER_DEADZONE): 回中, 不纠偏 */
-    if (absPosition <= STEER_DEADZONE) {
+    /* 死区内回中 */
+    float absPos = (positionIndex < 0.0f) ? -positionIndex : positionIndex;
+    if (absPos <= STEER_SERVO_DEADZONE) {
         return 1500u;
     }
 
-    for (uint8_t i = 0; i < 6; i++) {
-        if (absPosition <= anchor_pos[i]) {
-            /* 落在死区边界~anchor[i] 或相邻探头区间, 线性插值。
-             * i=0 时下界取死区边界(STEER_DEADZONE, 1500); 否则取上一锚点。 */
-            float lo_pos = (i == 0) ? STEER_DEADZONE : anchor_pos[i - 1];
-            uint16_t lo_us = (i == 0) ? 1500u : anchor_us[i - 1];
-            float frac = (absPosition - lo_pos) / (anchor_pos[i] - lo_pos);
-            return (uint16_t)((float)lo_us
-                              + frac * (float)(anchor_us[i] - lo_us));
-        }
-    }
-    return anchor_us[5];                    /* 超出最外探头(11) → 钳到端点 1720 */
+    /* 线性 P 映射: 1500 + pos × Kp */
+    float pulse = 1500.0f + positionIndex * STEER_KP;
+
+    /* 满舵封顶(机械极限) */
+    if (pulse > (float)SERVO_PULSE_RIGHT_US)  pulse = (float)SERVO_PULSE_RIGHT_US;
+    if (pulse < (float)SERVO_PULSE_LEFT_US)   pulse = (float)SERVO_PULSE_LEFT_US;
+
+    return (uint16_t)pulse;
 }
 
 /*===========================================================================
@@ -601,10 +590,9 @@ int main(void)
             }
         }
 
-        /*=== 舵机 + 后轮协同(直道/弯道分工)===
-         *   直道(|pos|≤0.5, 探头5/6): 舵机锁死1500, 后轮PD差速对中(差速≤10)
-         *   弯道(|pos|>0.5): 舵机查表纠偏(6/7/8/9=1540/1580/1620/1660μs), 两轮同速
-         *   两侧急弯(探头2+9): 回中 + 两轮同速
+        /*=== 舵机 + 后轮协同(全程线性P)===
+         *   正常循迹: 舵机=1500+pos×STEER_KP 线性纠偏 + 两轮同速
+         *   两侧急弯(探头1+10同时): 回中 + 两轮同速
          *   全白丢线 → 轮速冻结 + 右舵救线1710μs */
         bool left_outer  = sensor_get_raw(1);    /* 左急弯: 探头1(12路启用, 原2) */
         bool right_outer = sensor_get_raw(10);   /* 右急弯: 探头10(原9); 留0/11作极限冗余 */
@@ -631,38 +619,20 @@ int main(void)
             }
             /* 左舵丢线: 舵机不碰, Steering_tick 维持上次目标脉宽, 天然冻结 */
         } else {
-            /* === 正常循迹 === */
+            /* === 正常循迹: 全程线性P舵机 + 两轮同速 === */
             float positionIndex = sensorPositionToIndex(position);
             gLastPositionIndex = positionIndex;
             gLastPositionValid = true;
-            float absPosition = (positionIndex < 0.0f) ? -positionIndex : positionIndex;
 
-            /*=== 直道/弯道分流(以 STEER_DEADZONE 为界)===
-             * 直道(|pos|≤0.5): 舵机锁死回中1500, 靠后轮PD差速对中(差速≤LINE_MAX_DIFF)
-             * 弯道(|pos|>0.5): 舵机查表纠偏, 后轮两轮同速不差速 */
-            if (absPosition <= STEER_DEADZONE) {
-                /* === 直道: 舵机锁1500 + 后轮PD差速 === */
-                Steering_setPulseUs(STEER_CENTER_US);   /* 舵机锁死回中 */
-                line_track_run();                        /* 后轮PD差速对中(内部限幅差速≤10) */
-                last_left_pct  = g_telem_left;          /* 读回实际下发值, 供丢线冻结 */
-                last_right_pct = g_telem_right;
-            } else {
-                /* === 弯道: 舵机查表纠偏 + 两轮同速 === */
-                uint16_t pulseUs = pulseFromAbsPosition(absPosition);
-                if (positionIndex < 0.0f) {
-                    /* 左舵: 关于 1500μs 镜像 (右舵增量变左舵减量) */
-                    pulseUs = (uint16_t)(1500u + 1500u - pulseUs);
-                }
-                Steering_setPulseUs(pulseUs);
+            /* 舵机: 线性映射 1500 + pos×STEER_KP(死区内回中, 满舵封顶) */
+            Steering_setPulseUs(pulseFromPositionIndex(positionIndex));
 
-                /* 电机: 两轮同速 LINE_BASE_SPEED、不差速, 转向靠舵机。
-                 *       (丢线时冻结 last_*_pct) */
-                Motor_setSpeed(LINE_BASE_SPEED, LINE_BASE_SPEED);
-                g_telem_left  = LINE_BASE_SPEED;
-                g_telem_right = LINE_BASE_SPEED;
-                last_left_pct  = LINE_BASE_SPEED;
-                last_right_pct = LINE_BASE_SPEED;
-            }
+            /* 电机: 两轮同速 LINE_BASE_SPEED, 转向 100% 靠舵机 */
+            Motor_setSpeed(LINE_BASE_SPEED, LINE_BASE_SPEED);
+            g_telem_left  = LINE_BASE_SPEED;
+            g_telem_right = LINE_BASE_SPEED;
+            last_left_pct  = LINE_BASE_SPEED;
+            last_right_pct = LINE_BASE_SPEED;
         }
 
         /*=== ICM Yaw 累加 ===*/

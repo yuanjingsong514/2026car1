@@ -23,7 +23,7 @@
 /* 机械死区补偿(停止死区)：目标与实际脉宽容差 ≤ 此值时直接对齐并停，
  * 不再每拍强制走1μs —— 消除"到位后±1μs来回跳"的振荡(MG996R虚位也吞掉)。
  * 实车若仍抖可调大(如5),若到位不够准可调小(如2)。参考 ackermann_car。 */
-#define STEERING_DEADBAND_US    3u
+#define STEERING_DEADBAND_US    5u
 
 /* 舵机当前实际脉宽，初值跟 SysConfig 里 ccValue 的初始值一致 */
 static uint16_t gServoCurrentPulseUs = SERVO_PULSE_CENTER_US;
