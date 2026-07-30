@@ -53,12 +53,21 @@ static uint32_t millis(void)
 /* 主循环周期：5ms (200Hz) */
 #define CONTROL_LOOP_DELAY_CYCLES (CPUCLK_FREQ / 200)
 
-/* 停车刹车参数: 反转制动占空比% / 持续ms。停车瞬间短时反转把惯性刹掉, 再断电。 */
-#define BRAKE_PCT               25      /* 反转制动占空比25%(调小减停车抖动) */
-#define BRAKE_MS                80      /* 制动持续80ms(调短减抖动) */
+/* 停车: 12级线性降速到0(240ms), 无反转刹, 靠减速箱自锁停。
+ * 去掉反转刹: 反转→断电的冲击会让停稳后车体前后晃(小球前后转),
+ * 末尾降到0后直接断电, 减速箱自锁维持, 无反向冲击。 */
+#define SOFT_STOP_STEPS         12      /* 降速级数 (每级降 ~LINE_BASE_SPEED/12) */
+#define SOFT_STOP_STEP_MS       20u     /* 每级20ms, 总降速 12×20 = 240ms */
 
-/* S2 长按启动: 按住≥LONG_PRESS_MS 毫秒 → 启动跑5圈。短按忽略。 */
-#define LONG_PRESS_MS           1000u   /* 长按阈值1秒 */
+/* 起步软启动: 从启动起始速(越过电机死区)爬到LINE_BASE_SPEED。
+ * ★不从0开始: 电机低占空比(<死区)转不动, 车静止积攒后突然窜动(小球前冲)。
+ *   RAMP_START_PCT=可靠启动的最低速度, 第一级直接给到它, 避免长时间静止。
+ * RAMP_STEPS=爬坡级数(从RAMP_START_PCT到BASE), 每级RAMP_STEP_MS ms。 */
+#define RAMP_START_PCT          30      /* 启动起始速30%(越过电机死区, 避免静止后窜动) */
+#define RAMP_STEPS              6       /* 6级爬坡 (30%→54%, 每级+4%) */
+#define RAMP_STEP_MS            30u     /* 每级30ms, 总爬坡 6×30 = 180ms */
+
+/* S2 短按启动: 按一下 → 启动跑1圈 (消抖由 StartSwitch_consumeToggleEvent 处理) */
 
 /* VM 电压采样周期：每 25 个 tick (0.5s) 测一次 */
 #define VM_SENSE_PERIOD_TICKS 25u
@@ -77,12 +86,12 @@ static uint32_t millis(void)
 
 /*=== 编码器圈数换算(实车标定)===
  * ENCODER_PULSES_PER_REV: 跑道1圈对应的编码器脉冲数(左右平均)。实车精调。 */
-#define ENCODER_PULSES_PER_REV   20100
+#define ENCODER_PULSES_PER_REV   20600
 
 /*=== 圈数停车(编码器)===
  * 跑够 FINISH_LAPS 圈 → 永久停车。圈数 = 左右平均脉冲/ENCODER_PULSES_PER_REV。
  * 起跑时 gMotor*TotalPulses 清零, 故从起跑算。 */
-#define FINISH_LAPS             5u      /* 长按S2启动后跑5圈自动停 */
+#define FINISH_LAPS             1u      /* 短按S2启动后跑1圈自动停 */
 
 /* ★临时标定开关: 1=OLED显示原始脉冲数(÷1000千), 0=显示圈数。
  *   标定PPR时设1, 读完数据改回0。当前已标定完(PPR=24000), 保持0。 */
@@ -107,19 +116,12 @@ static uint32_t millis(void)
 #define STEER_KP                42.0f   /* 线性P系数: 舵机脉宽 = 1500 + pos×STEER_KP */
 #define STEER_SERVO_DEADZONE    0.3f   /* 舵机死区:|pos|≤0.3 回中1500(防5/6边界抖动) */
 #define SERVO_PULSE_LEFT_US     1000u   /* 左满舵μs */
-#define SERVO_PULSE_RIGHT_US    1780u   /* 右满舵μs */
+#define SERVO_PULSE_RIGHT_US    1800u   /* 右满舵μs */
 
 /* 丢线追舵：右转(顺时针,脉宽>1500)丢线时舵机打满到1710,把线找回来。轮速保持。 */
 #define STEER_CENTER_US        1500u
-#define LOSS_RIGHT_FULL_US     1780u   /* 右转丢线 → 舵机右满舵1780(顺时针救线, 同满舵) */
+#define LOSS_RIGHT_FULL_US     1800u   /* 右转丢线 → 舵机右满舵1800(顺时针救线, 同满舵) */
 
-/*=== 中间区域(S4~S7)微小差速辅助 ===
- * 线在中间4路(|positionIndex|≤DIFF_STEER_BAND)时给后轮加差速, 辅助舵机转向。
- * 方向(与舵机反向, 实车标定): 偏右→右快左慢, 偏左→左快右慢。
- * DIFF_PCT: 两轮总差速量(%), 拆成 ±DIFF_PCT/2 加减到基速上。 */
-#define DIFF_STEER_BAND        1.5f    /* 触发上限: |positionIndex|≤1.5 (S4~S7中间区域) */
-#define DIFF_STEER_DEADZONE    0.25f   /* 死区下限: |positionIndex|≤0.25 不差速(同舵机死区) */
-#define DIFF_PCT               5       /* 两轮总差5% (右+3/左-2 偏右, 对称反之时反向) */
 
 /*===========================================================================
  * 舵机 + 后轮差速协同循迹策略（按探头分区）
@@ -325,10 +327,10 @@ static uint16_t pulseFromPositionIndex(float positionIndex)
     float pulse;
     if (positionIndex > 0.0f) {
         /* 右舵(顺时针): 查表非线性, 初段柔/末段猛, 急弯打到满舵治右转不够。
-         * 锚点 {探头/index, 脉宽μs}: S6/0.5=1520, S7/1.0=1560, S8/1.5=1600, S9/2.0=1650, S10/2.5=1700, S11/3.0=1760
+         * 锚点 {探头/index, 脉宽μs}: S6/0.5=1520, S7/1.0=1540, S8/1.5=1600, S9/2.0=1660, S10/2.5=1720, S11/3.0=1800
          * 死区0.3~S6(0.5)间线性 1500→1520 过渡 */
         static const float r_pos[6] = { 0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f };
-        static const uint16_t r_us[6] = { 1520u, 1560u, 1600u, 1650u, 1700u, 1760u };
+        static const uint16_t r_us[6] = { 1520u, 1540u, 1600u, 1660u, 1720u, 1800u };
         if (absPos >= r_pos[5]) {
             pulse = (float)r_us[5];
         } else {
@@ -558,8 +560,6 @@ int main(void)
 
     uint32_t run_ms = 0;               /* 行驶累计时间 (ms), SysTick真实墙钟 */
     uint32_t run_start_ms = 0;         /* 起跑时刻的 SysTick 毫秒戳 */
-    uint32_t s2_press_start_ms = 0;   /* S2 本次按下时刻(长按计时用) */
-    bool s2_timing = false;           /* 是否正在长按计时(按住期间true) */
     uint16_t tick = 0;
     uint16_t vmSenseTicks = 0;
     int16_t  yaw = 0;
@@ -579,28 +579,34 @@ int main(void)
     kalman1_init_adaptive(&kf_gyro, 0.5f, 0.5f, 20.0f);
 
     while (1) {
-        /*=== S2 长按启动: 按住≥1秒 → 启动跑5圈。短按忽略。 ===*/
-        if (StartSwitch_isPressed()) {
-            if (!s2_timing) {
-                s2_timing = true;
-                s2_press_start_ms = millis();   /* 记按下时刻 */
-            } else if (!gSystemRunning &&
-                       (millis() - s2_press_start_ms) >= LONG_PRESS_MS) {
-                /* 持续按住达阈值, 且当前是停止状态 → 启动跑5圈 */
-                gSystemRunning = true;
-                run_start_ms = millis();            /* 计时从0开始 */
-                run_ms = 0;
-                gMotor1TotalPulses = 0;             /* 圈数清零, 从起跑算 */
-                gMotor2TotalPulses = 0;
-                oled_clear();
-                oled_show_time(run_ms);
-                oled_show_laps();
-                s2_timing = false;                  /* 启动后结束计时, 防止重复触发 */
+        /*=== S2 短按启动: 按一下 → 启动跑1圈。消抖由 consumeToggleEvent 处理。 ===*/
+        if (StartSwitch_consumeToggleEvent() && !gSystemRunning) {
+            /* 消抖通过的一次按下, 且当前是停止状态 → 启动跑1圈 */
+            gSystemRunning = true;
+            run_start_ms = millis();            /* 计时从0开始 */
+            run_ms = 0;
+            gMotor1TotalPulses = 0;             /* 圈数清零, 从起跑算 */
+            gMotor2TotalPulses = 0;
+            oled_clear();
+            oled_show_time(run_ms);
+            oled_show_laps();
+
+            /*=== 起步软启动: 从启动起始速(越过死区)爬到LINE_BASE_SPEED ===
+             * 第一级直接给RAMP_START_PCT(避免低占空比静止后突然窜动), 再逐级爬到基速。
+             * 阻塞式爬坡, 爬完才进正常循迹。爬坡期间舵机维持回中直行。 */
+            Steering_holdCenter();
+            for (uint8_t rs = 0; rs < RAMP_STEPS; rs++) {
+                int16_t sp = (int16_t)(RAMP_START_PCT +
+                    ((int32_t)(LINE_BASE_SPEED - RAMP_START_PCT) * rs / (RAMP_STEPS - 1)));
+                Motor_setSpeed(sp, sp);
+                Steering_tick();
+                for (uint16_t d = 0; d < RAMP_STEP_MS; d++) {
+                    delay_cycles(CPUCLK_FREQ / 1000u);
+                }
             }
-        } else {
-            s2_timing = false;   /* 松开 → 重置计时 */
+            /* 爬坡完成, 计时基准点设到此刻(爬坡期间不算行驶时间) */
+            run_start_ms = millis();
         }
-        StartSwitch_consumeToggleEvent();           /* 推进消抖(短按事件吃掉忽略) */
 
         /*=== 读编码器增量 ===*/
         int32_t motor1Delta = Encoder_getMotor1DeltaAndClear();
@@ -641,7 +647,17 @@ int main(void)
             if (laps >= FINISH_LAPS) {
                 gSystemRunning = false;              /* 永久停(同S2停) */
                 Steering_holdCenter();
-                Motor_brake(BRAKE_PCT, BRAKE_MS);   /* 短时反转制动把惯性刹掉, 再断电 */
+                /*=== 软停车: 12级线性降速到0 (240ms) + 反转轻刹收尾 ===
+                 * 逐步降速避免急停把惯性甩前(小球前滚); 降速期间舵机维持回中。 */
+                for (uint8_t ss = SOFT_STOP_STEPS; ss >= 1; ss--) {
+                    int16_t sp = (int16_t)((int32_t)LINE_BASE_SPEED * ss / SOFT_STOP_STEPS);
+                    Motor_setSpeed(sp, sp);
+                    Steering_tick();
+                    for (uint16_t d = 0; d < SOFT_STOP_STEP_MS; d++) {
+                        delay_cycles(CPUCLK_FREQ / 1000u);
+                    }
+                }
+                Motor_stop();                       /* 降速到0后断电, 减速箱自锁停(无反转刹, 不晃) */
                 oled_show_time(run_ms);              /* 冻结最终时间 */
                 oled_show_laps();                    /* 冻结最终圈数 */
                 Steering_tick();
@@ -685,28 +701,12 @@ int main(void)
             /* 舵机: 线性映射 1500 + pos×STEER_KP(死区内回中, 满舵封顶) */
             Steering_setPulseUs(pulseFromPositionIndex(positionIndex));
 
-            /* 电机: 两轮同速 LINE_BASE_SPEED; 中间区域(S4~S7)加微小差速辅助转向。
-             * 方向与舵机反向(实车标定): 偏右→右快左慢, 偏左→左快右慢。
-             * 死区/超出中间区域 → 两轮同速。 */
-            int16_t leftPct  = LINE_BASE_SPEED;
-            int16_t rightPct = LINE_BASE_SPEED;
-            float absIdx = (positionIndex < 0.0f) ? -positionIndex : positionIndex;
-            if (absIdx > DIFF_STEER_DEADZONE && absIdx <= DIFF_STEER_BAND) {
-                if (positionIndex > 0.0f) {
-                    /* 偏右: 右快左慢 (右+3/左-2) */
-                    rightPct += (DIFF_PCT + 1) / 2;   /* +3 */
-                    leftPct  -= DIFF_PCT / 2;         /* -2 */
-                } else {
-                    /* 偏左: 左快右慢 (左+3/右-2) */
-                    leftPct  += (DIFF_PCT + 1) / 2;   /* +3 */
-                    rightPct -= DIFF_PCT / 2;         /* -2 */
-                }
-            }
-            Motor_setSpeed(leftPct, rightPct);
-            g_telem_left  = leftPct;
-            g_telem_right = rightPct;
-            last_left_pct  = leftPct;
-            last_right_pct = rightPct;
+            /* 电机: 两轮始终同速 LINE_BASE_SPEED, 转向 100% 靠舵机 (无差速)。 */
+            Motor_setSpeed(LINE_BASE_SPEED, LINE_BASE_SPEED);
+            g_telem_left  = LINE_BASE_SPEED;
+            g_telem_right = LINE_BASE_SPEED;
+            last_left_pct  = LINE_BASE_SPEED;
+            last_right_pct = LINE_BASE_SPEED;
         }
 
         /*=== ICM Yaw 累加 ===*/
