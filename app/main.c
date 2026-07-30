@@ -325,10 +325,10 @@ static uint16_t pulseFromPositionIndex(float positionIndex)
     float pulse;
     if (positionIndex > 0.0f) {
         /* 右舵(顺时针): 查表非线性, 初段柔/末段猛, 急弯打到满舵治右转不够。
-         * 锚点 {探头/index, 脉宽μs}: S6/0.5=1520, S7/1.0=1560, S8/1.5=1610, S9/2.0=1660, S10/2.5=1710, S11/3.0=1760
+         * 锚点 {探头/index, 脉宽μs}: S6/0.5=1520, S7/1.0=1560, S8/1.5=1600, S9/2.0=1650, S10/2.5=1700, S11/3.0=1760
          * 死区0.3~S6(0.5)间线性 1500→1520 过渡 */
         static const float r_pos[6] = { 0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f };
-        static const uint16_t r_us[6] = { 1520u, 1560u, 1610u, 1660u, 1710u, 1760u };
+        static const uint16_t r_us[6] = { 1520u, 1560u, 1600u, 1650u, 1700u, 1760u };
         if (absPos >= r_pos[5]) {
             pulse = (float)r_us[5];
         } else {
