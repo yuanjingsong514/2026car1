@@ -49,3 +49,9 @@ bool StartSwitch_consumeToggleEvent(void)
 
     return false;
 }
+
+bool StartSwitch_isPressed(void)
+{
+    /* 内部上拉+按下接地: 读到0(低电平)=按下 */
+    return (DL_GPIO_readPins(GPIO_S2_PORT, GPIO_S2_PIN_S2_PIN) == 0);
+}

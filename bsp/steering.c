@@ -91,9 +91,9 @@ void Steering_tick(void)
         return;
     }
 
-    /* 一阶低通滤波: 每步朝目标走剩余差的 50%(系数 0.5, 加快响应治右转冲出去)。
-     * 大跳变更快到位, 弯道来得及打角。整数实现 step = diff*5/10。 */
-    int32_t step = (diff * 5) / 10;
+    /* 一阶低通滤波: 每步朝目标走剩余差的 40%(系数 0.4, 平滑与响应折中)。
+     * 整数实现 step = diff*4/10。 */
+    int32_t step = (diff * 4) / 10;
     gServoCurrentPulseUs = (uint16_t)((int32_t)gServoCurrentPulseUs + step);
     servoSetPulseUs(gServoCurrentPulseUs);
 }

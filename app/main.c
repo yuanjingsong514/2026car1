@@ -57,6 +57,9 @@ static uint32_t millis(void)
 #define BRAKE_PCT               25      /* 反转制动占空比25%(调小减停车抖动) */
 #define BRAKE_MS                80      /* 制动持续80ms(调短减抖动) */
 
+/* S2 长按启动: 按住≥LONG_PRESS_MS 毫秒 → 启动跑5圈。短按忽略。 */
+#define LONG_PRESS_MS           1000u   /* 长按阈值1秒 */
+
 /* VM 电压采样周期：每 25 个 tick (0.5s) 测一次 */
 #define VM_SENSE_PERIOD_TICKS 25u
 
@@ -79,7 +82,7 @@ static uint32_t millis(void)
 /*=== 圈数停车(编码器)===
  * 跑够 FINISH_LAPS 圈 → 永久停车。圈数 = 左右平均脉冲/ENCODER_PULSES_PER_REV。
  * 起跑时 gMotor*TotalPulses 清零, 故从起跑算。 */
-#define FINISH_LAPS             1u      /* 跑够1圈自动停(★实车调) */
+#define FINISH_LAPS             5u      /* 长按S2启动后跑5圈自动停 */
 
 /* ★临时标定开关: 1=OLED显示原始脉冲数(÷1000千), 0=显示圈数。
  *   标定PPR时设1, 读完数据改回0。当前已标定完(PPR=24000), 保持0。 */
@@ -104,11 +107,11 @@ static uint32_t millis(void)
 #define STEER_KP                42.0f   /* 线性P系数: 舵机脉宽 = 1500 + pos×STEER_KP */
 #define STEER_SERVO_DEADZONE    0.25f   /* 舵机死区:|pos|≤0.25 回中1500(防5/6边界抖动) */
 #define SERVO_PULSE_LEFT_US     1000u   /* 左满舵μs */
-#define SERVO_PULSE_RIGHT_US    1780u   /* 右满舵μs(提到1780治右转冲出去, ★确认机械允许) */
+#define SERVO_PULSE_RIGHT_US    1780u   /* 右满舵μs */
 
 /* 丢线追舵：右转(顺时针,脉宽>1500)丢线时舵机打满到1710,把线找回来。轮速保持。 */
 #define STEER_CENTER_US        1500u
-#define LOSS_RIGHT_FULL_US     1710u   /* 右转丢线 → 舵机右满舵(顺时针救线) */
+#define LOSS_RIGHT_FULL_US     1780u   /* 右转丢线 → 舵机右满舵1780(顺时针救线, 同满舵) */
 
 /*===========================================================================
  * 舵机 + 后轮差速协同循迹策略（按探头分区）
@@ -316,7 +319,7 @@ static uint16_t pulseFromPositionIndex(float positionIndex)
         /* 右舵(顺时针): 查表非线性, 初段柔/末段猛, 急弯打到满舵治右转不够。
          * 锚点 {pos, 脉宽μs}: 7=1540, 8=1580, 9=1640, 10=1700, 11=1750 */
         static const float r_pos[5] = { 1.0f, 1.5f, 2.0f, 2.5f, 3.0f };
-        static const uint16_t r_us[5] = { 1540u, 1580u, 1640u, 1700u, 1780u };
+        static const uint16_t r_us[5] = { 1540u, 1590u, 1640u, 1710u, 1780u };
         if (absPos >= r_pos[4]) {
             pulse = (float)r_us[4];
         } else {
@@ -527,6 +530,8 @@ int main(void)
 
     uint32_t run_ms = 0;               /* 行驶累计时间 (ms), SysTick真实墙钟 */
     uint32_t run_start_ms = 0;         /* 起跑时刻的 SysTick 毫秒戳 */
+    uint32_t s2_press_start_ms = 0;   /* S2 本次按下时刻(长按计时用) */
+    bool s2_timing = false;           /* 是否正在长按计时(按住期间true) */
     uint16_t tick = 0;
     uint16_t vmSenseTicks = 0;
     int16_t  yaw = 0;
@@ -546,25 +551,28 @@ int main(void)
     kalman1_init_adaptive(&kf_gyro, 0.5f, 0.5f, 20.0f);
 
     while (1) {
-        /*=== S2 启停开关：按一次启动并从0计时，再按停车并冻结时间 ===*/
-        if (StartSwitch_consumeToggleEvent()) {
-            gSystemRunning = !gSystemRunning;
-            if (!gSystemRunning) {
-                Steering_holdCenter();
-                Motor_brake(BRAKE_PCT, BRAKE_MS);   /* 短时反转制动把惯性刹掉, 再断电 */
-                run_ms = millis() - run_start_ms;   /* 停车: 算最终真实时长, 冻结 */
-                oled_show_time(run_ms);             /* 立即刷新, 冻结最终时间 */
-                oled_show_laps();                    /* 停车: 冻结最终圈数 */
-            } else {
-                run_start_ms = millis();            /* 启动: 记起跑时刻, 计时从0开始 */
+        /*=== S2 长按启动: 按住≥1秒 → 启动跑5圈。短按忽略。 ===*/
+        if (StartSwitch_isPressed()) {
+            if (!s2_timing) {
+                s2_timing = true;
+                s2_press_start_ms = millis();   /* 记按下时刻 */
+            } else if (!gSystemRunning &&
+                       (millis() - s2_press_start_ms) >= LONG_PRESS_MS) {
+                /* 持续按住达阈值, 且当前是停止状态 → 启动跑5圈 */
+                gSystemRunning = true;
+                run_start_ms = millis();            /* 计时从0开始 */
                 run_ms = 0;
-                gMotor1TotalPulses = 0;  /* 启动: 圈数清零, 从起跑算 */
+                gMotor1TotalPulses = 0;             /* 圈数清零, 从起跑算 */
                 gMotor2TotalPulses = 0;
-                oled_clear();            /* 清掉 page6 的 "YAW:" 等初始化残留 */
+                oled_clear();
                 oled_show_time(run_ms);
                 oled_show_laps();
+                s2_timing = false;                  /* 启动后结束计时, 防止重复触发 */
             }
+        } else {
+            s2_timing = false;   /* 松开 → 重置计时 */
         }
+        StartSwitch_consumeToggleEvent();           /* 推进消抖(短按事件吃掉忽略) */
 
         /*=== 读编码器增量 ===*/
         int32_t motor1Delta = Encoder_getMotor1DeltaAndClear();
@@ -631,7 +639,7 @@ int main(void)
             last_right_pct = LINE_BASE_SPEED;
         } else if (sensor_is_lost()) {
             /* 全白丢线 → 轮速冻结(复现上次有效输出)；舵机按丢线方向救线：
-             *   右舵丢线(车头已右偏,顺时针) → 舵机打满右满舵(1720μs)把线找回来；
+             *   右舵丢线(车头已右偏,顺时针) → 舵机打满右满舵(1780μs)把线找回来；
              *   左舵丢线/从未识别到线    → 维持上次目标脉宽(天然冻结)。 */
             gLastPositionValid = false;
             Motor_setSpeed(last_left_pct, last_right_pct);
@@ -643,8 +651,15 @@ int main(void)
             }
             /* 左舵丢线: 舵机不碰, Steering_tick 维持上次目标脉宽, 天然冻结 */
         } else {
-            /* === 正常循迹: 全程线性P舵机 + 两轮同速 === */
+            /* === 正常循迹: 全程查表/线性P舵机 + 两轮同速 === */
             float positionIndex = sensorPositionToIndex(position);
+
+            /* 位置低通滤波(治弯道高频快抖+平滑舵机): 系数0.12, 强力平滑positionIndex跳变,
+             * 避免目标脉宽在查表锚点间高频跳→舵机来回打→前轮抖。 */
+            static float s_pos_filt = 0.0f;
+            s_pos_filt += (positionIndex - s_pos_filt) * 0.12f;
+            positionIndex = s_pos_filt;
+
             gLastPositionIndex = positionIndex;
             gLastPositionValid = true;
 

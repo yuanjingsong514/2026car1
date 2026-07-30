@@ -33,4 +33,9 @@ bool StartSwitch_consumeToggleEvent(void);
  * 是 S2 事件后才调用这个函数。这里只做"置标记 + 清中断标志"。 */
 void StartSwitch_handlePendingEvent(void);
 
+/* 读取 S2 当前是否被按住( true=按住, false=松开 )。
+ * 用于长按判定: 主循环累计按住时长, 达到阈值触发动作。
+ * 内部上拉+按下接地, 所以读到的电平=0表示按下。 */
+bool StartSwitch_isPressed(void);
+
 #endif /* __START_SWITCH_H__ */

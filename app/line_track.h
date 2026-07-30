@@ -23,9 +23,9 @@
  * LINE_MAX_SPEED:  转弯时外侧轮上限%
  * LINE_MIN_SPEED:  转弯时内侧轮下限% (0=自由滑行，负值=反转刹车)
  *
- * 速度档：BASE=53 直行基础速；MAX=50 弯道外轮上限；MIN=15 内轮下限。
+ * 速度档：BASE=48 直行基础速；MAX=50 弯道外轮上限；MIN=15 内轮下限。
  *===========================================================================*/
-#define LINE_BASE_SPEED         53          /* 直行基础速 53%                              */
+#define LINE_BASE_SPEED         48          /* 直行基础速 48%                              */
 #define LINE_MAX_SPEED          60          /* 外轮上限 60%（=BASE，弯道外轮不加速）        */
 #define LINE_MIN_SPEED          15          /* 内轮下限 15%（最大差速 = 60-15 = 45%）      */
 #define LINE_MAX_DIFF           10          /* 差速量|diff|上限：内外轮百分比之差最大10%   */
