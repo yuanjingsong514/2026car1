@@ -54,8 +54,8 @@ static uint32_t millis(void)
 #define CONTROL_LOOP_DELAY_CYCLES (CPUCLK_FREQ / 200)
 
 /* 停车刹车参数: 反转制动占空比% / 持续ms。停车瞬间短时反转把惯性刹掉, 再断电。 */
-#define BRAKE_PCT               40      /* 反转制动占空比40%(★实车调: 太小刹不住, 太大反冲) */
-#define BRAKE_MS                150     /* 制动持续150ms(★实车调: 太短没刹完, 太长倒退) */
+#define BRAKE_PCT               25      /* 反转制动占空比25%(调小减停车抖动) */
+#define BRAKE_MS                80      /* 制动持续80ms(调短减抖动) */
 
 /* VM 电压采样周期：每 25 个 tick (0.5s) 测一次 */
 #define VM_SENSE_PERIOD_TICKS 25u
@@ -103,8 +103,8 @@ static uint32_t millis(void)
  *===========================================================================*/
 #define STEER_KP                42.0f   /* 线性P系数: 舵机脉宽 = 1500 + pos×STEER_KP */
 #define STEER_SERVO_DEADZONE    0.25f   /* 舵机死区:|pos|≤0.25 回中1500(防5/6边界抖动) */
-#define SERVO_PULSE_LEFT_US     1000u   /* 左满舵机械极限μs */
-#define SERVO_PULSE_RIGHT_US    1750u   /* 右满舵机械极限μs */
+#define SERVO_PULSE_LEFT_US     1000u   /* 左满舵μs */
+#define SERVO_PULSE_RIGHT_US    1780u   /* 右满舵μs(提到1780治右转冲出去, ★确认机械允许) */
 
 /* 丢线追舵：右转(顺时针,脉宽>1500)丢线时舵机打满到1710,把线找回来。轮速保持。 */
 #define STEER_CENTER_US        1500u
@@ -311,8 +311,32 @@ static uint16_t pulseFromPositionIndex(float positionIndex)
         return 1500u;
     }
 
-    /* 线性 P 映射: 1500 + pos × Kp */
-    float pulse = 1500.0f + positionIndex * STEER_KP;
+    float pulse;
+    if (positionIndex > 0.0f) {
+        /* 右舵(顺时针): 查表非线性, 初段柔/末段猛, 急弯打到满舵治右转不够。
+         * 锚点 {pos, 脉宽μs}: 7=1540, 8=1580, 9=1640, 10=1700, 11=1750 */
+        static const float r_pos[5] = { 1.0f, 1.5f, 2.0f, 2.5f, 3.0f };
+        static const uint16_t r_us[5] = { 1540u, 1580u, 1640u, 1700u, 1780u };
+        if (absPos >= r_pos[4]) {
+            pulse = (float)r_us[4];
+        } else {
+            for (uint8_t i = 1; i < 5; i++) {
+                if (absPos <= r_pos[i]) {
+                    float frac = (absPos - r_pos[i-1]) / (r_pos[i] - r_pos[i-1]);
+                    pulse = (float)r_us[i-1] + frac * (float)(r_us[i] - r_us[i-1]);
+                    break;
+                }
+            }
+            /* 死区~首个锚点(7)之间插值 */
+            if (absPos < r_pos[0]) {
+                float frac = (absPos - STEER_SERVO_DEADZONE) / (r_pos[0] - STEER_SERVO_DEADZONE);
+                pulse = 1500.0f + frac * (float)(r_us[0] - 1500u);
+            }
+        }
+    } else {
+        /* 左舵: 保持线性 1500 - |pos|×Kp */
+        pulse = 1500.0f + positionIndex * STEER_KP;
+    }
 
     /* 满舵封顶(机械极限) */
     if (pulse > (float)SERVO_PULSE_RIGHT_US)  pulse = (float)SERVO_PULSE_RIGHT_US;
