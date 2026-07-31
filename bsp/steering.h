@@ -37,4 +37,9 @@ void Steering_setPulseUs(uint16_t pulseUs);
 /* 每次控制循环调用一次：把舵机实际脉宽朝目标脉宽走一步。 */
 void Steering_tick(void);
 
+/* 读取当前目标脉宽(微秒) — 供 OLED 调试显示用。
+ * 目标脉宽由 Steering_setPulseUs()/holdCenter() 设置, 是舵机要逼近的值;
+ * 实际脉宽在 Steering_tick() 爬坡中可能滞后于目标。看目标能定位"猛打"。 */
+uint16_t Steering_getTargetPulseUs(void);
+
 #endif /* __STEERING_H__ */

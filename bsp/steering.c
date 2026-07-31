@@ -23,7 +23,7 @@
 /* 固定步长平滑(一级一级): 每拍(5ms)舵机朝目标脉宽走 STEERING_STEP_US,
  * 不超过剩余差值。入弯时舵机台阶式渐进, 不会锚点间跳变猛摆。
  * 步长越大到位越快但越接近直跳; 越小越柔但到位越慢。 */
-#define STEERING_STEP_US       8u
+#define STEERING_STEP_US       5u
 
 /* 机械死区补偿(停止死区): 目标与实际脉宽容差 ≤ 此值时直接对齐并停,
  * 消除末端来回跳的振荡。 */
@@ -98,4 +98,9 @@ void Steering_tick(void)
     if (diff < 0) step = -step;
     gServoCurrentPulseUs = (uint16_t)((int32_t)gServoCurrentPulseUs + step);
     servoSetPulseUs(gServoCurrentPulseUs);
+}
+
+uint16_t Steering_getTargetPulseUs(void)
+{
+    return gServoTargetPulseUs;
 }

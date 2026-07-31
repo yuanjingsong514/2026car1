@@ -20,8 +20,6 @@
 #include "sensor.h"
 #include "uart_pid.h"
 #include "oled.h"
-#include "icm45686.h"
-#include "kalman.h"
 #include "line_track.h"
 #include <math.h>
 
@@ -47,7 +45,6 @@ static uint32_t millis(void)
 /*===========================================================================
  * 配置
  *===========================================================================*/
-#define ICM_TEST_MODE           0       /* 1=ICM独立测试, 0=正常循迹模式   */
 #define OLED_TEST_MODE          0       /* 1=OLED纯点灯诊断, 0=正常循迹    */
 #define POWERON_DELAY_MS        2000    /* 上电等待时间 (ms)              */
 
@@ -74,16 +71,13 @@ static uint32_t millis(void)
 /*=== 速度档: 两键两档, 按下启动并保持该速度跑完1圈 ===
  *   S2  按下 → 快速模式 (SPEED_FAST%),  BTN1 按下 → 慢速模式 (SPEED_SLOW%)
  *   启动时把选中速度代入爬坡终点 + 循迹基速。 */
-#define SPEED_FAST              52      /* S2 快速模式 52% */
+#define SPEED_FAST              51      /* S2 快速模式 51% */
 #define SPEED_SLOW              40      /* BTN1 慢速模式 40% */
 
 /* S2 短按启动: 按一下 → 启动跑1圈 (消抖由 StartSwitch_consumeToggleEvent 处理) */
 
 /* VM 电压采样周期：每 25 个 tick (0.5s) 测一次 */
 #define VM_SENSE_PERIOD_TICKS 25u
-
-/* 陀螺仪诊断统计周期：每 200 个 tick (1s) */
-#define STAT_DISPLAY_TICKS 200u
 
 /* OLED 遥测周期：每 40 个 tick (200ms) */
 #define OLED_TELEM_TICKS 40u
@@ -123,8 +117,7 @@ static uint32_t millis(void)
  *  - 后轮全程两轮同速 LINE_BASE_SPEED, 转向 100% 靠舵机线性纠偏
  *  STEER_KP=42: 每1.0偏差=42μs≈15°, 弯道力度足
  *===========================================================================*/
-#define STEER_KP                42.0f   /* 线性P系数: 舵机脉宽 = 1500 + pos×STEER_KP */
-#define STEER_SERVO_DEADZONE    0.3f   /* 舵机死区:|pos|≤0.3 回中1500(防5/6边界抖动) */
+#define STEER_SERVO_DEADZONE    0.55f   /* 舵机死区:|pos|≤0.55 回中1500(吞S5/S6抖动,直道不画龙) */
 #define SERVO_PULSE_LEFT_US     1000u   /* 左满舵μs */
 #define SERVO_PULSE_RIGHT_US    1800u   /* 右满舵μs */
 
@@ -218,73 +211,7 @@ int main(void)
     }
 }
 
-#elif ICM_TEST_MODE
-/*===========================================================================
- * ★ ICM-45686 独立测试模式 (保持不变，完整保留)
- *===========================================================================*/
-
-int main(void)
-{
-    SYSCFG_DL_init();
-
-    DL_UART_enableInterrupt(PID_UART_INST, DL_UART_INTERRUPT_RX);
-    NVIC_ClearPendingIRQ(PID_UART_INST_INT_IRQN);
-    NVIC_EnableIRQ(PID_UART_INST_INT_IRQN);
-    uart_pid_init();
-
-    oled_init();
-    delay_cycles(CPUCLK_FREQ / 10);
-
-    oled_clear();
-    oled_show_string(0, 0, "ICM INIT...        ");
-    uart_putstr("\r\n=== ICM45686 TEST ===\r\n");
-
-    bool icm_ok = icm45686_init();
-    uint8_t who = icm45686_get_last_whoami();
-
-    /*=== OLED 永久显示 ICM 通信诊断结果 ===
-     * WHO=E9 → 通信完美   WHO=FF → MISO 悬空(线没接)   WHO=00 → MISO 拉低(短路)
-     * WHO=其他 → 通信位错误(SCK 接触不良/线太长) */
-    oled_clear();
-    {
-        char l0[17] = "WHO:  ";
-        l0[6] = "0123456789ABCDEF"[(who >> 4) & 0x0F];
-        l0[7] = "0123456789ABCDEF"[who & 0x0F];
-        l0[8] = 0;
-        oled_show_string(0, 0, l0);
-    }
-    oled_show_string(2, 0, icm_ok ? "COMM: OK  (E9)"   : "COMM: FAIL");
-    oled_show_string(4, 0, "expect E9");
-    oled_show_string(6, 0, "PB2-5:SPI  3V3:VCC");
-
-    uart_putstr("\r\n=== ICM45686 TEST ===\r\n");
-    uart_putstr(icm_ok ? "INIT: OK\r\n" : "INIT: FAIL\r\n");
-
-    /* 通信通了：在 OLED 第 6 行显示实时角速度，转车能看到数值变化 = 彻底验证 */
-    while (1) {
-        if (icm_ok) {
-            int16_t gz = icm45686_read_gyro_z();   /* 去零偏后的 LSB */
-            char l6[17] = "GZ:        ";
-            /* 显示十进制 gz（约 -32768~32767，静止应近 0）*/
-            int16_t v = gz;
-            char tmp[8];
-            uint8_t tn = 0;
-            bool neg = v < 0;
-            if (neg) v = -v;
-            if (v == 0) tmp[tn++] = '0';
-            while (v > 0 && tn < 7) { tmp[tn++] = '0' + (v % 10); v /= 10; }
-            uint8_t n = 4;
-            if (neg) l6[n++] = '-';
-            while (tn > 0 && n < 16) l6[n++] = tmp[--tn];
-            while (n < 16) l6[n++] = ' ';
-            l6[n] = 0;
-            oled_show_string(6, 0, l6);
-        }
-        delay_cycles(CPUCLK_FREQ / 10);   /* 100ms 刷一次 */
-    }
-}
-
-#else /* ICM_TEST_MODE == 0 — 正常循迹模式 */
+#else /* 正常循迹模式 (默认) */
 
 /*===========================================================================
  * 全局诊断变量 (非 static，方便调试器直接查看)
@@ -295,6 +222,7 @@ uint32_t gVmMilliVolts = 0;       /* 最近一次 VM 电压 (mV) */
 float gLastPositionIndex = 0.0f;  /* 最近一次线位置 (换算到 -5.5~+5.5) */
 bool gLastPositionValid = false;  /* 灰度数据是否有效 */
 bool gSystemRunning = false;      /* S2 紧急停车用：true=跑，false=停 */
+bool gSystemPaused = false;       /* S2 运行中再按暂停:true=暂停(保留进度,再按继续) */
 
 /*===========================================================================
  * 辅助: 一行 OLED 状态提示（固定 16 字符，左对齐补空格）
@@ -311,9 +239,9 @@ static void oled_status(uint8_t page, const char *msg)
 }
 
 /*===========================================================================
- * 辅助: sensor_calc_position 返回 int16_t (0.01°单位), 换算到 float 位置
- * weight_i = i - 5.5 → position = sum*50, 所以 posIndex = position / 550.0f * 5.5f
- * 简化: posIndex = (float)position * (5.5f / 550.0f) = (float)position / 100.0f
+ * 辅助: sensor_calc_position 返回 int16_t (0.01°单位), 换算到 float positionIndex
+ * 新算法(加权平均 i-5.5): position = positionIndex × 100, 范围 ±550
+ * 所以 posIndex = (float)position / 100.0f
  *===========================================================================*/
 static float sensorPositionToIndex(int16_t position)
 {
@@ -326,6 +254,22 @@ static float sensorPositionToIndex(int16_t position)
  *   |positionIndex|≤STEER_SERVO_DEADZONE → 回中1500(吞5/6边界噪声)
  *   线性映射无分段, 直道偏差小→舵量小, 自然丝滑。
  *===========================================================================*/
+/*===========================================================================
+ * 辅助: 把线位置(positionIndex)映射成舵机脉宽 (借鉴 ackermann_car 公式法)
+ *
+ *   死区(|positionIndex|≤STEER_SERVO_DEADZONE): 回中1500
+ *   死区外: absPos 从 [死区, STEER_POS_MAX] 线性映射到 steerRatio [0,1],
+ *           再两段线性插值到脉宽:
+ *             右舵: 1500 + steerRatio × (1800-1500)   (每级 +60μs/index, 等间距)
+ *             左舵: 1500 - steerRatio × (1500-1000)   (每级 -100μs/index, 等间距)
+ *           左右不对称由满舵值(1000/1800)天然体现, 匹配机械左满舵<右满舵。
+ *   满舵封顶: steerRatio clamp 到 [0,1], 脉宽自然落在 [1000, 1800]。
+ *
+ *   等间距公式法 vs 旧锚点查表: 无跳变(任意 index 变化脉宽连续),
+ *   缓弧线平滑跟随, 不存在"S7→S8 跳60μs"这类锚点间大跳变。
+ *===========================================================================*/
+#define STEER_POS_MAX           5.5f    /* positionIndex 物理边缘(最外侧探头) */
+
 static uint16_t pulseFromPositionIndex(float positionIndex)
 {
     /* 死区内回中 */
@@ -334,54 +278,22 @@ static uint16_t pulseFromPositionIndex(float positionIndex)
         return 1500u;
     }
 
+    /* absPos 从 [死区, STEER_POS_MAX] 映射到 steerRatio [0,1] */
+    float t = (absPos - STEER_SERVO_DEADZONE) / (STEER_POS_MAX - STEER_SERVO_DEADZONE);
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+
+    /* 两段线性插值到脉宽(借鉴 ackermann pulseFromSteerRatio) */
     float pulse;
     if (positionIndex > 0.0f) {
-        /* 右舵(顺时针): 查表非线性, 初段柔/末段猛, 急弯打到满舵治右转不够。
-         * 锚点 {探头/index, 脉宽μs}: S6/0.5=1520, S7/1.0=1540, S8/1.5=1600, S9/2.0=1660, S10/2.5=1720, S11/3.0=1800
-         * 死区0.3~S6(0.5)间线性 1500→1520 过渡 */
-        static const float r_pos[6] = { 0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f };
-        static const uint16_t r_us[6] = { 1520u, 1540u, 1600u, 1660u, 1720u, 1800u };
-        if (absPos >= r_pos[5]) {
-            pulse = (float)r_us[5];
-        } else {
-            for (uint8_t i = 1; i < 6; i++) {
-                if (absPos <= r_pos[i]) {
-                    float frac = (absPos - r_pos[i-1]) / (r_pos[i] - r_pos[i-1]);
-                    pulse = (float)r_us[i-1] + frac * (float)(r_us[i] - r_us[i-1]);
-                    break;
-                }
-            }
-            /* 死区~首个锚点(S6/0.5)之间插值: 1500 → 1520 */
-            if (absPos < r_pos[0]) {
-                float frac = (absPos - STEER_SERVO_DEADZONE) / (r_pos[0] - STEER_SERVO_DEADZONE);
-                pulse = 1500.0f + frac * (float)(r_us[0] - 1500u);
-            }
-        }
+        /* 右舵: 1500 + t × (1800-1500) */
+        pulse = 1500.0f + t * (float)(SERVO_PULSE_RIGHT_US - 1500u);
     } else {
-        /* 左舵(逆时针): 查表非线性, 与右舵对称结构, 允许逐探头精调。
-         * 锚点 {|pos|/探头, 脉宽μs}: S5/0.5=1479, S4/1.0=1458, S3/1.5=1437, S2/2.0=1416, S1/2.5=1395, S0/3.0=1374
-         * 死区0.3~S5(0.5)间线性 1500→1479 过渡 */
-        static const float l_pos[6] = { 0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f };
-        static const uint16_t l_us[6] = { 1479u, 1458u, 1437u, 1416u, 1395u, 1374u };
-        if (absPos >= l_pos[5]) {
-            pulse = (float)l_us[5];
-        } else {
-            for (uint8_t i = 1; i < 6; i++) {
-                if (absPos <= l_pos[i]) {
-                    float frac = (absPos - l_pos[i-1]) / (l_pos[i] - l_pos[i-1]);
-                    pulse = (float)l_us[i-1] + frac * (float)(l_us[i] - l_us[i-1]);
-                    break;
-                }
-            }
-            /* 死区~首个锚点(S5/0.5)之间插值: 1500 → 1479 */
-            if (absPos < l_pos[0]) {
-                float frac = (absPos - STEER_SERVO_DEADZONE) / (l_pos[0] - STEER_SERVO_DEADZONE);
-                pulse = 1500.0f - frac * (float)(1500u - l_us[0]);
-            }
-        }
+        /* 左舵: 1500 - t × (1500-1000) */
+        pulse = 1500.0f - t * (float)(1500u - SERVO_PULSE_LEFT_US);
     }
 
-    /* 满舵封顶(机械极限) */
+    /* 满舵封顶(机械极限, 正常情况 t≤1 已封顶, 双保险) */
     if (pulse > (float)SERVO_PULSE_RIGHT_US)  pulse = (float)SERVO_PULSE_RIGHT_US;
     if (pulse < (float)SERVO_PULSE_LEFT_US)   pulse = (float)SERVO_PULSE_LEFT_US;
 
@@ -454,6 +366,27 @@ static void oled_show_laps(void)
 }
 
 /*===========================================================================
+ * 辅助: 显示舵机目标脉冲 "P:NNNN" (page 0, 左对齐, 调试用)
+ *   调试入弯猛打/弧线转不过时, 实时看目标脉宽变化。
+ *===========================================================================*/
+static void oled_show_pulse(void)
+{
+    uint16_t pulse = Steering_getTargetPulseUs();
+    char t[10];
+    uint8_t n = 0;
+    t[n++] = 'P'; t[n++] = ':';
+    char num[6];
+    uint8_t tn = 0;
+    uint16_t v = pulse;
+    if (v == 0) num[tn++] = '0';
+    while (v > 0 && tn < 5) { num[tn++] = (char)('0' + (v % 10)); v /= 10; }
+    while (tn > 0) t[n++] = num[--tn];
+    while (n < 9) t[n++] = ' ';            /* 补空格清残留 */
+    t[n] = '\0';
+    oled_show_string(0, 0, t);            /* page 0, 列 0 */
+}
+
+/*===========================================================================
  * 主函数
  *===========================================================================*/
 int main(void)
@@ -489,34 +422,8 @@ int main(void)
      * 收不到数据（RX 拔掉则垃圾进不来、初始化干净）。延后使能 + 清错误
      * 标志，让上电垃圾被丢弃，UART 干净就绪后再接收。 */
 
-    /*--- ICM45686 初始化 + WHO_AM_I 自检 (小车须静止) ---*/
-    oled_status(0, "INIT ICM...");
-    bool icm_ok = icm45686_init();
-
     /*--- 循迹控制器 ---*/
     line_track_init();
-
-    /*═══════════════════════════════════════════════════════════════
-     * 阶段 0.5: ICM 自检结果上屏
-     *═══════════════════════════════════════════════════════════════*/
-    if (icm_ok) {
-        extern uint8_t g_spi_err_count;
-        char line0[18] = "ICM ERR   /100    ";
-        line0[7]  = '0' + (g_spi_err_count / 10) % 10;
-        line0[8]  = '0' + g_spi_err_count % 10;
-        if (g_spi_err_count < 10) line0[7] = ' ';
-        oled_show_string(0, 0, line0);
-    } else {
-        uint8_t who = icm45686_get_last_whoami();
-        char line0[17] = "ICM FAIL WHO:    ";
-        line0[13] = "0123456789ABCDEF"[(who >> 4) & 0x0F];
-        line0[14] = "0123456789ABCDEF"[who & 0x0F];
-        oled_show_string(0, 0, line0);
-    }
-    oled_show_string(2, 0, "RAW :             ");
-    oled_show_string(4, 0, "GYR :             ");
-    oled_show_string(6, 0, "YAW :             ");
-    uart_putstr(icm_ok ? "ICM OK\r\n" : "ICM INIT FAIL\r\n");
 
     /*═══════════════════════════════════════════════════════════════
      * 阶段 1: 上电自检 (2s)
@@ -566,6 +473,7 @@ int main(void)
      *   按一次 S2 开始跑并从 0 计时；再按一次停车并冻结时间显示。
      *═══════════════════════════════════════════════════════════════*/
     gSystemRunning = false;            /* ★ 上电不自动跑，等按 S2 */
+    gSystemPaused = false;            /* 上电未暂停 */
     oled_clear();
     oled_show_time(0);                 /* 初始显示 00:00.0，等待启动 */
 
@@ -573,8 +481,6 @@ int main(void)
     uint32_t run_start_ms = 0;         /* 起跑时刻的 SysTick 毫秒戳 */
     uint16_t tick = 0;
     uint16_t vmSenseTicks = 0;
-    int16_t  yaw = 0;
-    int16_t  gyr_filt = 0;
 
     /* 当前行驶速度(百分比): S2启动=SPEED_FAST, BTN1启动=SPEED_SLOW。循迹全程用它。 */
     int16_t g_run_speed = SPEED_FAST;
@@ -583,38 +489,77 @@ int main(void)
     int16_t last_left_pct  = 0;
     int16_t last_right_pct = 0;
 
-    /* 诊断统计: 滑动记录 ICM raw 的最大/最小值 */
-    int16_t d_min = 32000;
-    int16_t d_max = -32000;
-    uint16_t stat_tick = 0;
-
-    /* 自适应卡尔曼滤波陀螺 Z 轴角速度 */
-    kf1_t kf_gyro;
-    kalman1_init_adaptive(&kf_gyro, 0.5f, 0.5f, 20.0f);
-
     while (1) {
-        /*=== 启动检测: S2=快速档, BTN1=慢速档。任一键按一下 → 以对应速度跑1圈 ===*/
-        bool do_start = false;
-        if (StartSwitch_consumeToggleEvent() && !gSystemRunning) {
-            g_run_speed = SPEED_FAST;           /* S2 → 快速模式 */
-            do_start = true;
+        /*=== S2 多状态: 停止→启动 / 运行→暂停 / 暂停→继续 ===*/
+        if (StartSwitch_consumeToggleEvent()) {
+            if (!gSystemRunning) {
+                /* 停止状态 → S2 启动(快速档) */
+                g_run_speed = SPEED_FAST;
+                gSystemRunning = true;
+                gSystemPaused = false;
+                run_start_ms = millis();
+                run_ms = 0;
+                gMotor1TotalPulses = 0;
+                gMotor2TotalPulses = 0;
+                oled_clear();
+                oled_show_time(run_ms);
+                oled_show_laps();
+
+                /* 起步软启动: 从启动起始速(越过死区)爬到 g_run_speed */
+                Steering_holdCenter();
+                for (uint8_t rs = 0; rs < RAMP_STEPS; rs++) {
+                    int16_t sp = (int16_t)(RAMP_START_PCT +
+                        ((int32_t)(g_run_speed - RAMP_START_PCT) * rs / (RAMP_STEPS - 1)));
+                    Motor_setSpeed(sp, sp);
+                    Steering_tick();
+                    for (uint16_t d = 0; d < RAMP_STEP_MS; d++) {
+                        delay_cycles(CPUCLK_FREQ / 1000u);
+                    }
+                }
+                run_start_ms = millis();            /* 爬坡完才开始计时 */
+            } else if (!gSystemPaused) {
+                /* 运行中 → S2 暂停(软停车, 保留圈数进度) */
+                gSystemPaused = true;
+                Steering_holdCenter();
+                for (uint8_t ss = SOFT_STOP_STEPS; ss >= 1; ss--) {
+                    int16_t sp = (int16_t)((int32_t)g_run_speed * ss / SOFT_STOP_STEPS);
+                    Motor_setSpeed(sp, sp);
+                    Steering_tick();
+                    for (uint16_t d = 0; d < SOFT_STOP_STEP_MS; d++) {
+                        delay_cycles(CPUCLK_FREQ / 1000u);
+                    }
+                }
+                Motor_stop();
+            } else {
+                /* 暂停中 → S2 继续(恢复运行, 不重置圈数/时间) */
+                gSystemPaused = false;
+                run_start_ms = millis() - run_ms;   /* 保持已跑时间连续 */
+                /* 软重启: 从0爬回 g_run_speed */
+                Steering_holdCenter();
+                for (uint8_t rs = 0; rs < RAMP_STEPS; rs++) {
+                    int16_t sp = (int16_t)(RAMP_START_PCT +
+                        ((int32_t)(g_run_speed - RAMP_START_PCT) * rs / (RAMP_STEPS - 1)));
+                    Motor_setSpeed(sp, sp);
+                    Steering_tick();
+                    for (uint16_t d = 0; d < RAMP_STEP_MS; d++) {
+                        delay_cycles(CPUCLK_FREQ / 1000u);
+                    }
+                }
+                run_start_ms = millis() - run_ms;   /* 爬坡完对齐时间 */
+            }
         } else if (Button_consumeToggleEvent() && !gSystemRunning) {
-            g_run_speed = SPEED_SLOW;           /* BTN1 → 慢速模式 */
-            do_start = true;
-        }
-        if (do_start) {
+            /* 停止状态 → BTN1 启动(慢速档) */
+            g_run_speed = SPEED_SLOW;
             gSystemRunning = true;
-            run_start_ms = millis();            /* 计时从0开始 */
+            gSystemPaused = false;
+            run_start_ms = millis();
             run_ms = 0;
-            gMotor1TotalPulses = 0;             /* 圈数清零, 从起跑算 */
+            gMotor1TotalPulses = 0;
             gMotor2TotalPulses = 0;
             oled_clear();
             oled_show_time(run_ms);
             oled_show_laps();
 
-            /*=== 起步软启动: 从启动起始速(越过死区)爬到 g_run_speed ===
-             * 第一级直接给RAMP_START_PCT(避免低占空比静止后突然窜动), 再逐级爬到选中速度。
-             * 阻塞式爬坡, 爬完才进正常循迹。爬坡期间舵机维持回中直行。 */
             Steering_holdCenter();
             for (uint8_t rs = 0; rs < RAMP_STEPS; rs++) {
                 int16_t sp = (int16_t)(RAMP_START_PCT +
@@ -625,7 +570,6 @@ int main(void)
                     delay_cycles(CPUCLK_FREQ / 1000u);
                 }
             }
-            /* 爬坡完成, 计时基准点设到此刻(爬坡期间不算行驶时间) */
             run_start_ms = millis();
         }
 
@@ -644,8 +588,8 @@ int main(void)
             gVmMilliVolts = VmSense_getVoltageMilliVolts();
         }
 
-        /*=== 停止状态：只推进舵机，不跑控制逻辑，时间冻结不涨 ===*/
-        if (!gSystemRunning) {
+        /*=== 停止/暂停状态：只推进舵机，不跑控制逻辑，时间冻结不涨 ===*/
+        if (!gSystemRunning || gSystemPaused) {
             Steering_tick();
             delay_cycles(CONTROL_LOOP_DELAY_CYCLES);
             continue;
@@ -667,6 +611,7 @@ int main(void)
             uint32_t laps = (uint32_t)avg_pulses / (uint32_t)ENCODER_PULSES_PER_REV;
             if (laps >= FINISH_LAPS) {
                 gSystemRunning = false;              /* 永久停(同S2停) */
+                gSystemPaused = false;               /* 清暂停标志 */
                 Steering_holdCenter();
                 /*=== 软停车: 12级线性降速到0 (240ms) + 反转轻刹收尾 ===
                  * 逐步降速避免急停把惯性甩前(小球前滚); 降速期间舵机维持回中。 */
@@ -735,22 +680,6 @@ int main(void)
             last_right_pct = g_run_speed;
         }
 
-        /*=== ICM Yaw 累加 ===*/
-        yaw = icm45686_get_yaw();
-
-        /*=== 陀螺角速度卡尔曼滤波 ===*/
-        gyr_filt = (int16_t)kalman1_update_adaptive(&kf_gyro,
-            (float)icm45686_read_gyro_z());
-
-        /*=== 滑动统计 ICM raw min/max ===*/
-        {
-            uint8_t hi, lo;
-            int16_t be = icm45686_diag_read_z(&hi, &lo);
-            int16_t gz = be - icm45686_diag_get_bias();
-            if (gz < d_min) d_min = gz;
-            if (gz > d_max) d_max = gz;
-        }
-
         /*=== 舵机平滑步进 ===*/
         Steering_tick();
 
@@ -761,16 +690,9 @@ int main(void)
         if (tick >= TIME_DISPLAY_TICKS) {
             tick = 0;
             uart_pid_send_telemetry();
+            oled_show_pulse();             /* page 0: 舵机目标脉冲(调试) */
             oled_show_time(run_ms);
             oled_show_laps();              /* 圈数显示(page 6) */
-        }
-
-        /*=== ICM 统计 (每 1s) ===*/
-        stat_tick++;
-        if (stat_tick >= STAT_DISPLAY_TICKS) {
-            stat_tick = 0;
-            d_min = 32000;
-            d_max = -32000;
         }
 
         /*=== 5ms 延时 ===*/
@@ -778,4 +700,4 @@ int main(void)
     }
 }
 
-#endif /* ICM_TEST_MODE */
+#endif /* 正常循迹模式 */

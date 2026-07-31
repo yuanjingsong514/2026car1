@@ -113,16 +113,23 @@ void sensor_init(void)
 }
 
 /*===========================================================================
- * 计算黑线位置 — 加权求和 (对齐 STM32 tracker.c)
+ * 计算黑线位置 — 加权平均 (借鉴 ackermann_car, 替代旧 ±6 累加算法)
  *
- * 权重: S0=-6 ... S5=-1 | S6=+1 ... S11=+6
- * 仅 g_binary[i]==1 (黑) 的传感器计入
+ * 权重: weight_i = i - 5.5 (i=0..11), 即 S0=-5.5 ... S5=-0.5 | S6=+0.5 ... S11=+5.5
+ * positionIndex = Σ(点亮探头的权重) / 点亮探头数   (加权平均, 不是累加)
+ *
+ * ★ 与旧 ±6 累加算法的区别:
+ *   旧(±6累加): 线压多探头时 index 叠加变大(S6+S7=1.5=单S8, 混淆)
+ *   新(i-5.5平均): 线压多探头取平均位置, index 连续(单探头0.5/1.5, 相邻1.0/2.0)
+ *   消除"相邻叠加=远端单探头"的混淆, 缓弧线推进时 index 平滑过渡。
+ *
+ * 返回值: positionIndex × 100 (保留 0.01° 单位习惯, 范围 ±550, 与旧接口兼容)
+ *         丢线返回 SENSOR_POSITION_LOST
  *===========================================================================*/
 int16_t sensor_calc_position(void)
 {
-    static const int8_t w[12] = {-6,-5,-4,-3,-2,-1, 1,2,3,4,5,6};
-    int16_t sum = 0;
-    int16_t pos;
+    int8_t activeCount = 0;
+    float weightedSum = 0.0f;
     uint8_t i;
 
     if (!g_ready) return sensor_get_last_position();
@@ -135,10 +142,15 @@ int16_t sensor_calc_position(void)
     }
 
     for (i = 0; i < 12; i++) {
-        if (g_binary[i] && !SENSOR_MASKED(i)) sum += w[i];
+        if (g_binary[i] && !SENSOR_MASKED(i)) {
+            weightedSum += (float)i - 5.5f;
+            activeCount++;
+        }
     }
 
-    pos = sum * 50;
+    /* 加权平均得 positionIndex (范围 ±5.5), ×100 转成 0.01° 单位 position */
+    float positionIndex = weightedSum / (float)activeCount;
+    int16_t pos = (int16_t)(positionIndex * 100.0f);
 
     if (pos > 550)  pos = 550;
     if (pos < -550) pos = -550;
