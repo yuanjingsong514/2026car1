@@ -15,6 +15,7 @@
 #include "encoder.h"
 #include "steering.h"
 #include "start_switch.h"
+#include "button.h"
 #include "vm_sense.h"
 #include "sensor.h"
 #include "uart_pid.h"
@@ -53,11 +54,14 @@ static uint32_t millis(void)
 /* 主循环周期：5ms (200Hz) */
 #define CONTROL_LOOP_DELAY_CYCLES (CPUCLK_FREQ / 200)
 
-/* 停车: 12级线性降速到0(240ms), 无反转刹, 靠减速箱自锁停。
- * 去掉反转刹: 反转→断电的冲击会让停稳后车体前后晃(小球前后转),
- * 末尾降到0后直接断电, 减速箱自锁维持, 无反向冲击。 */
-#define SOFT_STOP_STEPS         12      /* 降速级数 (每级降 ~LINE_BASE_SPEED/12) */
+/* 停车: 12级线性降速到0(240ms)。
+ * 收尾按速度档区分:
+ *   S2 快速档(惯性大) → 反转轻刹卸残余惯性(Motor_brake)
+ *   BTN1 慢速档(惯性小) → 直接断电靠减速箱自锁(Motor_stop, 无反转冲击不晃) */
+#define SOFT_STOP_STEPS         12      /* 降速级数 (每级降 ~g_run_speed/12) */
 #define SOFT_STOP_STEP_MS       20u     /* 每级20ms, 总降速 12×20 = 240ms */
+#define BRAKE_PCT               12      /* S2快档收尾反转制动12%(轻, 减抖) */
+#define BRAKE_MS                30      /* 制动30ms */
 
 /* 起步软启动: 从启动起始速(越过电机死区)爬到LINE_BASE_SPEED。
  * ★不从0开始: 电机低占空比(<死区)转不动, 车静止积攒后突然窜动(小球前冲)。
@@ -66,6 +70,12 @@ static uint32_t millis(void)
 #define RAMP_START_PCT          30      /* 启动起始速30%(越过电机死区, 避免静止后窜动) */
 #define RAMP_STEPS              6       /* 6级爬坡 (30%→54%, 每级+4%) */
 #define RAMP_STEP_MS            30u     /* 每级30ms, 总爬坡 6×30 = 180ms */
+
+/*=== 速度档: 两键两档, 按下启动并保持该速度跑完1圈 ===
+ *   S2  按下 → 快速模式 (SPEED_FAST%),  BTN1 按下 → 慢速模式 (SPEED_SLOW%)
+ *   启动时把选中速度代入爬坡终点 + 循迹基速。 */
+#define SPEED_FAST              52      /* S2 快速模式 52% */
+#define SPEED_SLOW              40      /* BTN1 慢速模式 40% */
 
 /* S2 短按启动: 按一下 → 启动跑1圈 (消抖由 StartSwitch_consumeToggleEvent 处理) */
 
@@ -466,6 +476,7 @@ int main(void)
     Steering_init();
     Encoder_init();
     StartSwitch_init();
+    Button_init();
     VmSense_init();
     oled_status(0, "INIT PERIPH");
 
@@ -565,6 +576,9 @@ int main(void)
     int16_t  yaw = 0;
     int16_t  gyr_filt = 0;
 
+    /* 当前行驶速度(百分比): S2启动=SPEED_FAST, BTN1启动=SPEED_SLOW。循迹全程用它。 */
+    int16_t g_run_speed = SPEED_FAST;
+
     /* 丢线冻结: 记录最后一次实际下发的左右轮速，丢线时原样复现 */
     int16_t last_left_pct  = 0;
     int16_t last_right_pct = 0;
@@ -579,9 +593,16 @@ int main(void)
     kalman1_init_adaptive(&kf_gyro, 0.5f, 0.5f, 20.0f);
 
     while (1) {
-        /*=== S2 短按启动: 按一下 → 启动跑1圈。消抖由 consumeToggleEvent 处理。 ===*/
+        /*=== 启动检测: S2=快速档, BTN1=慢速档。任一键按一下 → 以对应速度跑1圈 ===*/
+        bool do_start = false;
         if (StartSwitch_consumeToggleEvent() && !gSystemRunning) {
-            /* 消抖通过的一次按下, 且当前是停止状态 → 启动跑1圈 */
+            g_run_speed = SPEED_FAST;           /* S2 → 快速模式 */
+            do_start = true;
+        } else if (Button_consumeToggleEvent() && !gSystemRunning) {
+            g_run_speed = SPEED_SLOW;           /* BTN1 → 慢速模式 */
+            do_start = true;
+        }
+        if (do_start) {
             gSystemRunning = true;
             run_start_ms = millis();            /* 计时从0开始 */
             run_ms = 0;
@@ -591,13 +612,13 @@ int main(void)
             oled_show_time(run_ms);
             oled_show_laps();
 
-            /*=== 起步软启动: 从启动起始速(越过死区)爬到LINE_BASE_SPEED ===
-             * 第一级直接给RAMP_START_PCT(避免低占空比静止后突然窜动), 再逐级爬到基速。
+            /*=== 起步软启动: 从启动起始速(越过死区)爬到 g_run_speed ===
+             * 第一级直接给RAMP_START_PCT(避免低占空比静止后突然窜动), 再逐级爬到选中速度。
              * 阻塞式爬坡, 爬完才进正常循迹。爬坡期间舵机维持回中直行。 */
             Steering_holdCenter();
             for (uint8_t rs = 0; rs < RAMP_STEPS; rs++) {
                 int16_t sp = (int16_t)(RAMP_START_PCT +
-                    ((int32_t)(LINE_BASE_SPEED - RAMP_START_PCT) * rs / (RAMP_STEPS - 1)));
+                    ((int32_t)(g_run_speed - RAMP_START_PCT) * rs / (RAMP_STEPS - 1)));
                 Motor_setSpeed(sp, sp);
                 Steering_tick();
                 for (uint16_t d = 0; d < RAMP_STEP_MS; d++) {
@@ -650,14 +671,19 @@ int main(void)
                 /*=== 软停车: 12级线性降速到0 (240ms) + 反转轻刹收尾 ===
                  * 逐步降速避免急停把惯性甩前(小球前滚); 降速期间舵机维持回中。 */
                 for (uint8_t ss = SOFT_STOP_STEPS; ss >= 1; ss--) {
-                    int16_t sp = (int16_t)((int32_t)LINE_BASE_SPEED * ss / SOFT_STOP_STEPS);
+                    int16_t sp = (int16_t)((int32_t)g_run_speed * ss / SOFT_STOP_STEPS);
                     Motor_setSpeed(sp, sp);
                     Steering_tick();
                     for (uint16_t d = 0; d < SOFT_STOP_STEP_MS; d++) {
                         delay_cycles(CPUCLK_FREQ / 1000u);
                     }
                 }
-                Motor_stop();                       /* 降速到0后断电, 减速箱自锁停(无反转刹, 不晃) */
+                /* 收尾按速度档: S2快档(惯性大)反转刹, BTN1慢档(惯性小)直接断电 */
+                if (g_run_speed >= SPEED_FAST) {
+                    Motor_brake(BRAKE_PCT, BRAKE_MS);   /* S2快档: 反转轻刹卸残余惯性 */
+                } else {
+                    Motor_stop();                       /* BTN1慢档: 断电, 减速箱自锁(无反转冲击) */
+                }
                 oled_show_time(run_ms);              /* 冻结最终时间 */
                 oled_show_laps();                    /* 冻结最终圈数 */
                 Steering_tick();
@@ -676,11 +702,11 @@ int main(void)
         if (left_outer && right_outer) {
             /* 两侧急弯同时触发（十字/T 字/全黑）→ 当作直行，回中 + 两轮同速 */
             Steering_holdCenter();
-            Motor_setSpeed(LINE_BASE_SPEED, LINE_BASE_SPEED);
-            g_telem_left  = LINE_BASE_SPEED;
-            g_telem_right = LINE_BASE_SPEED;
-            last_left_pct  = LINE_BASE_SPEED;
-            last_right_pct = LINE_BASE_SPEED;
+            Motor_setSpeed(g_run_speed, g_run_speed);
+            g_telem_left  = g_run_speed;
+            g_telem_right = g_run_speed;
+            last_left_pct  = g_run_speed;
+            last_right_pct = g_run_speed;
         } else if (sensor_is_lost()) {
             /* 全白丢线 → 轮速冻结(复现上次有效输出)；舵机按丢线方向救线：
              *   右舵丢线(车头已右偏,顺时针) → 舵机打满右满舵(1780μs)把线找回来；
@@ -702,11 +728,11 @@ int main(void)
             Steering_setPulseUs(pulseFromPositionIndex(positionIndex));
 
             /* 电机: 两轮始终同速 LINE_BASE_SPEED, 转向 100% 靠舵机 (无差速)。 */
-            Motor_setSpeed(LINE_BASE_SPEED, LINE_BASE_SPEED);
-            g_telem_left  = LINE_BASE_SPEED;
-            g_telem_right = LINE_BASE_SPEED;
-            last_left_pct  = LINE_BASE_SPEED;
-            last_right_pct = LINE_BASE_SPEED;
+            Motor_setSpeed(g_run_speed, g_run_speed);
+            g_telem_left  = g_run_speed;
+            g_telem_right = g_run_speed;
+            last_left_pct  = g_run_speed;
+            last_right_pct = g_run_speed;
         }
 
         /*=== ICM Yaw 累加 ===*/

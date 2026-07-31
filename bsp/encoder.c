@@ -13,6 +13,7 @@
 
 #include "encoder.h"
 #include "start_switch.h"
+#include "button.h"
 #include "ti_msp_dl_config.h"
 
 /* 两个电机各自的累计脉冲计数，只在 GROUP1_IRQHandler（中断上下文）里写 */
@@ -84,6 +85,9 @@ void GROUP1_IRQHandler(void)
         switch (gpiobIidx) {
             case GPIO_S2_PIN_S2_IIDX:
                 StartSwitch_handlePendingEvent();
+                break;
+            case GPIO_BUTTONS_BTN1_IIDX:
+                Button_handlePendingEvent();
                 break;
             case GPIO_ENCODERS_E1A_IIDX:
                 gMotor1Count += ENCODER_MOTOR1_DIRECTION_SIGN * quadratureStep(&gMotor1PrevState, readMotor1State());
