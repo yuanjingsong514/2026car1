@@ -78,10 +78,32 @@ void Encoder_init(void)
  * DL_GPIO_IIDX_NO_INTR 为止，避免漏事件。
  *
  * PORTA 上只有 E1B(PA13) 一个中断源，理论上没有排队风险，但同样用循环写法防御。 */
+/* GROUP1_IRQHandler — 编码器 + 按键共用
+ *
+ * ★GROUP1 是【两层】中断结构, 这是右路 E1B(PA13) 一直收不到中断的根因:
+ *     第1层: CPUSS->INT_GROUP[1].IIDX — 指出是 GPIOA 还是 GPIOB 触发的
+ *     第2层: 各端口自己的 IIDX      — 指出是哪个引脚
+ *   原来的写法跳过第1层直接读端口 IIDX。GROUP 层的 pending 没被消费, 中断退出
+ *   后立刻重入, 而 PORTA 的处理在函数末尾, 总是被打断 —— 所以 PB12(E1A) 正常、
+ *   PA13(E1B) 恒不触发, 右路退化成单相计数, 净值永远在 0/1 之间跳。
+ *
+ * ★读 GROUP IIDX 只会返回【一个】端口, 但 GPIOA/GPIOB 共用同一个中断号, 两个
+ *   端口可能同时有事件。所以读完 GROUP 层后【两个端口都要查】, 不能只查 GROUP
+ *   IIDX 指出的那一个 —— 否则另一个端口的事件会被漏掉。这也是 TI 官方
+ *   GPIOMSPM0.c 的做法(见其注释 "check all pending interrupts on both ports")。
+ *
+ * 每个端口内部用 while 循环读到 NO_INTR 为止: 一个端口上可能同时挂多个引脚事件,
+ * IIDX 每次只返回优先级最高的一个, 读完自动更新成下一个。
+ * PORTA 上除 E1B 外还有 UART/I2C/ICM 等外设引脚, 非 E1B 的事件读一次即自清,
+ * 循环照样能退出, 不会卡死。 */
 void GROUP1_IRQHandler(void)
 {
+    /* 第1层: 消费 GROUP 层 pending。必须读, 否则中断反复重入。 */
+    (void)DL_Interrupt_getPendingGroup(DL_INTERRUPT_GROUP_1);
+
+    /* 第2层-PORTB: E1A(PB12) / E2A(PB17) / E2B(PB18) / S2 / BTN1 / BTN2 */
     DL_GPIO_IIDX gpiobIidx;
-    while ((gpiobIidx = DL_GPIO_getPendingInterrupt(GPIO_ENCODERS_E1A_PORT)) != DL_GPIO_IIDX_NO_INTR) {
+    while ((gpiobIidx = DL_GPIO_getPendingInterrupt(GPIOB)) != DL_GPIO_IIDX_NO_INTR) {
         switch (gpiobIidx) {
             case GPIO_S2_PIN_S2_IIDX:
                 StartSwitch_handlePendingEvent();
@@ -89,33 +111,30 @@ void GROUP1_IRQHandler(void)
             case GPIO_BUTTONS_BTN1_IIDX:
                 Button_handlePendingEvent();
                 break;
+            case GPIO_BUTTONS_BTN2_IIDX:
+                Button2_handlePendingEvent();
+                break;
             case GPIO_ENCODERS_E1A_IIDX:
                 gMotor1Count += ENCODER_MOTOR1_DIRECTION_SIGN * quadratureStep(&gMotor1PrevState, readMotor1State());
-                DL_GPIO_clearInterruptStatus(GPIO_ENCODERS_E1A_PORT, GPIO_ENCODERS_E1A_PIN);
                 break;
             case GPIO_ENCODERS_E2A_IIDX:
                 gMotor2Count += ENCODER_MOTOR2_DIRECTION_SIGN * quadratureStep(&gMotor2PrevState, readMotor2State());
-                DL_GPIO_clearInterruptStatus(GPIO_ENCODERS_E2A_PORT, GPIO_ENCODERS_E2A_PIN);
                 break;
             case GPIO_ENCODERS_E2B_IIDX:
                 gMotor2Count += ENCODER_MOTOR2_DIRECTION_SIGN * quadratureStep(&gMotor2PrevState, readMotor2State());
-                DL_GPIO_clearInterruptStatus(GPIO_ENCODERS_E2B_PORT, GPIO_ENCODERS_E2B_PIN);
                 break;
             default:
                 break;
         }
     }
 
+    /* 第2层-PORTA: E1B(PA13)。★必须查, 不能因为 GROUP IIDX 报的是 GPIOB 就跳过 */
     DL_GPIO_IIDX gpioaIidx;
-    while ((gpioaIidx = DL_GPIO_getPendingInterrupt(GPIO_ENCODERS_E1B_PORT)) != DL_GPIO_IIDX_NO_INTR) {
-        switch (gpioaIidx) {
-            case GPIO_ENCODERS_E1B_IIDX:
-                gMotor1Count += ENCODER_MOTOR1_DIRECTION_SIGN * quadratureStep(&gMotor1PrevState, readMotor1State());
-                DL_GPIO_clearInterruptStatus(GPIO_ENCODERS_E1B_PORT, GPIO_ENCODERS_E1B_PIN);
-                break;
-            default:
-                break;
+    while ((gpioaIidx = DL_GPIO_getPendingInterrupt(GPIOA)) != DL_GPIO_IIDX_NO_INTR) {
+        if (gpioaIidx == GPIO_ENCODERS_E1B_IIDX) {
+            gMotor1Count += ENCODER_MOTOR1_DIRECTION_SIGN * quadratureStep(&gMotor1PrevState, readMotor1State());
         }
+        /* 其它 PORTA 事件(UART/I2C/ICM 等): getPendingInterrupt 已自清, 忽略即可 */
     }
 }
 

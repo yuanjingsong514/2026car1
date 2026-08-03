@@ -43,11 +43,28 @@ bool StartSwitch_consumeToggleEvent(void)
 
     if (gPendingPress) {
         gPendingPress = false;
+
+        /* ★电平复核: 中断只说明"某一刻有过边沿", 不代表现在还按着。
+         * 抬车/放车时的机械震动会让按键触点瞬间通断, 产生几微秒的脉冲 ——
+         * 中断照样触发, 但手并没有按下去。原来只看 gPendingPress 就认账,
+         * 所以搬动车子会莫名启动。
+         * 这里回读引脚: 真按下时手指会按住至少几十毫秒, 电平持续为低;
+         * 震动脉冲早已弹回高电平, 直接丢弃。 */
+        if (!StartSwitch_isPressed()) {
+            return false;                    /* 抖动, 不是真按键 */
+        }
+
         gDebounceTicksRemaining = DEBOUNCE_TICKS;
         return true;
     }
 
     return false;
+}
+
+void StartSwitch_clearPending(void)
+{
+    gPendingPress = false;
+    gDebounceTicksRemaining = DEBOUNCE_TICKS;
 }
 
 bool StartSwitch_isPressed(void)

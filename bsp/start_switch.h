@@ -33,6 +33,12 @@ bool StartSwitch_consumeToggleEvent(void);
  * 是 S2 事件后才调用这个函数。这里只做"置标记 + 清中断标志"。 */
 void StartSwitch_handlePendingEvent(void);
 
+/* 清掉尚未消费的按键标记, 并重置消抖窗口。
+ * 用在阻塞动作(启动爬坡/软停车)结束后 —— 阻塞期间主循环停转, 消抖计时不推进,
+ * 但 GPIO 中断照常把松手抖动记成 pending。不清的话阻塞一结束就被当成新按键
+ * 事件消费, 状态立刻再翻转一次(表现为"按了没反应"/"刚启动又停"). */
+void StartSwitch_clearPending(void);
+
 /* 读取 S2 当前是否被按住( true=按住, false=松开 )。
  * 用于长按判定: 主循环累计按住时长, 达到阈值触发动作。
  * 内部上拉+按下接地, 所以读到的电平=0表示按下。 */
